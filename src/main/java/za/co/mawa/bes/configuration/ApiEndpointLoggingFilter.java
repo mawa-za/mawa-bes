@@ -133,6 +133,11 @@ public class ApiEndpointLoggingFilter extends OncePerRequestFilter {
 
     private boolean shouldHideBody(String path) {
         return path.contains("/update-password")
+                // Never persist OTPs, handoff tokens, bearer refresh tokens or their response bodies.
+                || path.startsWith("/v2/tenant-support-access")
+                || path.contains("/handoff")
+                || path.startsWith("/v2/admin-handoff")
+                || path.contains("/refresh-token")
                 || path.contains("/outgoing-email")
                 || path.contains("/authenticate")
                 || path.contains("/change-password")

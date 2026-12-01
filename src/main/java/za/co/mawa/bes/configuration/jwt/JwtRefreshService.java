@@ -25,12 +25,15 @@ public class JwtRefreshService {
 
     private final JwtTokenUtil jwtTokenUtil;
     private final JwtUserDetailsService jwtUserDetailsService;
+    private final za.co.mawa.bes.service.TenantSupportAccessService tenantSupportAccess;
     public JwtRefreshService(
             JwtTokenUtil jwtTokenUtil,
-            JwtUserDetailsService jwtUserDetailsService
+            JwtUserDetailsService jwtUserDetailsService,
+            za.co.mawa.bes.service.TenantSupportAccessService tenantSupportAccess
     ) {
         this.jwtTokenUtil = jwtTokenUtil;
         this.jwtUserDetailsService = jwtUserDetailsService;
+        this.tenantSupportAccess = tenantSupportAccess;
     }
 
     public JwtResponse refresh(String refreshToken) {
@@ -52,6 +55,21 @@ public class JwtRefreshService {
             // Refresh is a public endpoint, so JwtRequestFilter intentionally does not
             // establish tenant context. Set it before loading the tenant-scoped user.
             TenantContext.setCurrentTenant(tenantId);
+            if (Boolean.TRUE.equals(existingClaims.get("platform_session", Boolean.class))) {
+                Object platformExpiry = existingClaims.get("access_expires_at");
+                if (platformExpiry instanceof Number n && n.longValue() > 0
+                        && n.longValue() <= System.currentTimeMillis()) {
+                    throw new RefreshSessionRejected("PLATFORM_ACCESS_EXPIRED");
+                }
+                Object grantId = existingClaims.get("support_grant_id");
+                Object end = existingClaims.get("support_expires_at");
+                try {
+                    tenantSupportAccess.assertActiveSession(grantId == null ? null : grantId.toString(),
+                            end instanceof Number n ? n.longValue() : 0L);
+                } catch (SecurityException ex) {
+                    throw new RefreshSessionRejected("TENANT_SUPPORT_CLOSED");
+                }
+            }
             JwtUserDetailsService.AccessTokenUser authenticatedUser =
                     jwtUserDetailsService.loadAccessTokenUser(username);
             String claimFailure = jwtTokenUtil.refreshTokenValidationFailure(

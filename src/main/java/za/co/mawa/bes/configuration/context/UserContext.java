@@ -19,6 +19,8 @@ public class UserContext {
     private static final ThreadLocal<Boolean> externalTransactionsBlocked = new ThreadLocal<>();
     private static final ThreadLocal<Date> accessExpiresAt = new ThreadLocal<>();
     private static final ThreadLocal<String> handoffId = new ThreadLocal<>();
+    private static final ThreadLocal<String> supportGrantId = new ThreadLocal<>();
+    private static final ThreadLocal<Long> supportExpiresAt = new ThreadLocal<>();
     private static final ThreadLocal<String> accessReason = new ThreadLocal<>();
     private static final ThreadLocal<String> ticketReference = new ThreadLocal<>();
     private static final ThreadLocal<String> handoffRoleId = new ThreadLocal<>();
@@ -54,6 +56,10 @@ public class UserContext {
     public static Boolean isExternalTransactionsBlocked() { return Boolean.TRUE.equals(externalTransactionsBlocked.get()); }
     public static void setAccessExpiresAt(Date value) { accessExpiresAt.set(value); }
     public static Date getAccessExpiresAt() { return accessExpiresAt.get(); }
+    public static void setSupportGrantId(String value) { supportGrantId.set(value); }
+    public static String getSupportGrantId() { return supportGrantId.get(); }
+    public static void setSupportExpiresAt(Long value) { supportExpiresAt.set(value); }
+    public static Long getSupportExpiresAt() { return supportExpiresAt.get(); }
     public static void setHandoffId(String value) { handoffId.set(value); }
     public static String getHandoffId() { return handoffId.get(); }
     public static void setAccessReason(String value) { accessReason.set(value); }
@@ -69,7 +75,7 @@ public class UserContext {
         currentUser.remove(); currentUserPartner.remove(); currentUserId.remove();
         platformSession.remove(); backgroundSession.remove(); platformUserId.remove(); platformUsername.remove(); platformDisplayName.remove();
         platformEmail.remove(); accountType.remove(); accessScope.remove(); testUser.remove(); protectedUser.remove();
-        externalTransactionsBlocked.remove(); accessExpiresAt.remove(); handoffId.remove(); accessReason.remove(); ticketReference.remove();
+        externalTransactionsBlocked.remove(); accessExpiresAt.remove(); handoffId.remove(); supportGrantId.remove(); supportExpiresAt.remove(); accessReason.remove(); ticketReference.remove();
         handoffRoleId.remove(); handoffRoleDescription.remove();
     }
 }

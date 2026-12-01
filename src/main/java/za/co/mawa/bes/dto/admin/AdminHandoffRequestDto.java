@@ -24,5 +24,6 @@ public class AdminHandoffRequestDto {
     private java.util.List<String> roleIds;
     private String accessReason;
     private String ticketReference;
+    private String supportOtp;
     private String redirectPath;
 }

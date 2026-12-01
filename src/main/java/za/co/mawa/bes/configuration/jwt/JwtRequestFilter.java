@@ -38,6 +38,7 @@ public class JwtRequestFilter extends OncePerRequestFilter {
 
     @Autowired
     private JwtTokenUtil jwtTokenUtil;
+    @Autowired private za.co.mawa.bes.service.TenantSupportAccessService tenantSupportAccess;
     @Autowired
     private MawaPayDeviceIdentityService deviceIdentityService;
 
@@ -118,6 +119,11 @@ public class JwtRequestFilter extends OncePerRequestFilter {
                     Long expiry = longClaim(tokenClaims, "access_expires_at");
                     UserContext.setAccessExpiresAt(expiry == null || expiry <= 0 ? null : new Date(expiry));
                     UserContext.setHandoffId(textClaim(tokenClaims, "handoff_id"));
+                    String supportGrantId = textClaim(tokenClaims, "support_grant_id");
+                    Long supportExpiry = longClaim(tokenClaims, "support_expires_at");
+                    tenantSupportAccess.assertActiveSession(supportGrantId, supportExpiry == null ? 0 : supportExpiry);
+                    UserContext.setSupportGrantId(supportGrantId);
+                    UserContext.setSupportExpiresAt(supportExpiry);
                     UserContext.setAccessReason(textClaim(tokenClaims, "access_reason"));
                     UserContext.setTicketReference(textClaim(tokenClaims, "ticket_reference"));
                     UserContext.setHandoffRoleId(textClaim(tokenClaims, "handoff_role_id"));
@@ -154,6 +160,10 @@ public class JwtRequestFilter extends OncePerRequestFilter {
 
             chain.doFilter(request, response);
 
+        } catch (SecurityException ex) {
+            log.warn("Platform support authentication rejected: {}", ex.getMessage());
+            SecurityContextHolder.clearContext();
+            response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "Tenant support permission is closed or expired");
         } catch (AuthenticationException ex) {
             log.warn("JWT user authentication failed: {}", ex.getMessage());
             SecurityContextHolder.clearContext();
