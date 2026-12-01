@@ -200,6 +200,8 @@ public class JwtTokenUtil implements Serializable {
             String accessReason,
             String ticketReference,
             String redirectPath,
+            String supportGrantId,
+            long supportExpiresAt,
             long expiryInMs
     ) {
         Map<String, Object> claims = new HashMap<>();
@@ -222,6 +224,8 @@ public class JwtTokenUtil implements Serializable {
         claims.put("ticket_reference", ticketReference == null ? "" : ticketReference);
         claims.put("redirect_path", redirectPath == null ? "/home" : redirectPath);
         claims.put("handoff_id", java.util.UUID.randomUUID().toString());
+        claims.put("support_grant_id", supportGrantId);
+        claims.put("support_expires_at", supportExpiresAt);
         return doGenerateToken(claims, "admin-handoff", tenantId, expiryInMs);
     }
 

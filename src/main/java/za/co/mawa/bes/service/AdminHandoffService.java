@@ -30,6 +30,7 @@ public class AdminHandoffService {
     @Autowired private JwtTokenUtil jwtTokenUtil;
     @Autowired private UserService userService;
     @Autowired private RoleRepository roleRepository;
+    @Autowired private TenantSupportAccessService tenantSupportAccess;
     @Autowired private PlatformPrincipalAuditRepository platformAuditRepository;
 
     @Value("${mawa.internal.service-token:}") private String internalServiceToken;
@@ -45,13 +46,24 @@ public class AdminHandoffService {
     public AdminHandoffResponseDto createHandoff(AdminHandoffRequestDto request) {
         if (request == null || !StringUtils.hasText(request.getTenant())) throw new IllegalArgumentException("Tenant is required");
         String redirectPath = normalizeRedirectPath(request.getRedirectPath());
-        long expiresAt = System.currentTimeMillis() + handoffTtlMs;
+        String priorTenant = TenantContext.getCurrentTenant();
+        TenantSupportAccessService.AuthorisedGrant grant;
+        try {
+            TenantContext.setCurrentTenant(request.getTenant().trim());
+            grant = tenantSupportAccess.authoriseHandoff(request.getSupportOtp());
+        } finally {
+            if (priorTenant == null || priorTenant.isBlank()) TenantContext.clear();
+            else TenantContext.setCurrentTenant(priorTenant);
+        }
+        long expiresAt = Math.min(System.currentTimeMillis() + handoffTtlMs, grant.sessionExpiresAt());
+        if (expiresAt <= System.currentTimeMillis()) throw new SecurityException("Support authorisation has expired");
         String token = jwtTokenUtil.generateAdminHandoffToken(
                 request.getTenant().trim(), request.getTenantHost(), request.getTenantUrl(), request.getAdminUsername(),
                 request.getPlatformUserId(), request.getDisplayName(), request.getEmail(), request.getAccountType(),
                 request.getPlatformScope(), request.getTestUser(), request.getProtectedUser(),
                 request.getExternalTransactionsBlocked(), request.getExpiresAt(), request.getRoleIds(),
-                request.getAccessReason(), request.getTicketReference(), redirectPath, handoffTtlMs);
+                request.getAccessReason(), request.getTicketReference(), redirectPath,
+                grant.id(), grant.sessionExpiresAt(), Math.max(1000L, expiresAt - System.currentTimeMillis()));
         AdminHandoffResponseDto response = new AdminHandoffResponseDto();
         response.setTenant(request.getTenant()); response.setTenantHost(request.getTenantHost()); response.setTenantUrl(request.getTenantUrl());
         response.setHandoffToken(token); response.setExpiresAt(expiresAt);
@@ -81,6 +93,8 @@ public class AdminHandoffService {
         String tenantHost = text(claims, "tenant_host");
         String tenantUrl = text(claims, "tenant_url");
         String handoffId = text(claims, "handoff_id");
+        String supportGrantId = text(claims, "support_grant_id");
+        Long supportExpiresAt = number(claims, "support_expires_at");
         String platformUsername = text(claims, "admin_username");
         String platformUserId = text(claims, "platform_user_id");
         String displayName = text(claims, "platform_display_name");
@@ -96,6 +110,10 @@ public class AdminHandoffService {
         try {
             TenantContext.setCurrentTenant(tenant);
             TenantContext.setCurrentTenantURL(resolveBaseUrl(tenantUrl, tenantHost));
+            tenantSupportAccess.assertActiveSession(supportGrantId, supportExpiresAt == null ? 0 : supportExpiresAt);
+            if (accessExpiresAt == null || accessExpiresAt <= 0 || accessExpiresAt > supportExpiresAt) {
+                accessExpiresAt = supportExpiresAt;
+            }
             String username = StringUtils.hasText(handoffUsername) ? handoffUsername.trim() : UserService.SYSTEM_USER;
             UserDto systemUser = userService.getUserByName(username);
             if (systemUser == null || !StringUtils.hasText(systemUser.getId())) {
@@ -116,6 +134,8 @@ public class AdminHandoffService {
             sessionClaims.put("external_transactions_blocked", externalBlocked);
             sessionClaims.put("access_expires_at", accessExpiresAt);
             sessionClaims.put("handoff_id", handoffId);
+            sessionClaims.put("support_grant_id", supportGrantId);
+            sessionClaims.put("support_expires_at", supportExpiresAt);
             sessionClaims.put("access_reason", accessReason);
             sessionClaims.put("ticket_reference", ticketReference);
             sessionClaims.put("handoff_role_id", handoffRole.getId());
@@ -136,7 +156,7 @@ public class AdminHandoffService {
             response.setHandoffId(handoffId); response.setAccessReason(accessReason); response.setTicketReference(ticketReference);
 
             platformAuditRepository.save(PlatformPrincipalAuditEntity.builder()
-                    .handoffId(handoffId).platformUserId(platformUserId).username(platformUsername).displayName(displayName)
+                    .handoffId(handoffId).supportGrantId(supportGrantId).platformUserId(platformUserId).username(platformUsername).displayName(displayName)
                     .email(email).tenantId(tenant).erpRoleId(handoffRole.getId()).accessScope(accessScope)
                     .accountType(accountType).testUser(testUser)
                     .externalTransactionsBlocked(externalBlocked).accessReason(accessReason).ticketReference(ticketReference)

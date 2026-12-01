@@ -55,13 +55,28 @@ public class InternalAdminController {
 
     private final Gson gson = new Gson();
 
+    /** Legacy route cannot establish a tenant before OpenEntityManagerInView; fail closed. */
     @RequestMapping(value = "/internal/admin/handoff", method = RequestMethod.POST)
-    public ResponseEntity<?> createHandoff(@RequestHeader HttpHeaders headers, @RequestBody AdminHandoffRequestDto requestDto) {
+    public ResponseEntity<?> legacyHandoff() {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .body("Tenant-scoped support handoff endpoint is required");
+    }
+
+    /** InternalTenantContextFilter establishes tenant schema BEFORE JPA opens an EntityManager. */
+    @RequestMapping(value = "/internal/admin/tenant/{tenant}/handoff", method = RequestMethod.POST)
+    public ResponseEntity<?> createHandoff(@RequestHeader HttpHeaders headers, @PathVariable String tenant,
+                                            @RequestBody AdminHandoffRequestDto requestDto) {
         try {
             validateInternalToken(headers);
-            return ResponseEntity.ok(gson.toJson(adminHandoffService.createHandoff(requestDto)));
         } catch (SecurityException ex) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(ex.getMessage());
+        }
+        try {
+            if (requestDto == null || !tenant.equals(requestDto.getTenant()))
+                throw new SecurityException("Handoff tenant does not match the authorised tenant route");
+            return ResponseEntity.ok(gson.toJson(adminHandoffService.createHandoff(requestDto)));
+        } catch (SecurityException ex) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ex.getMessage());
         } catch (Exception ex) {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(ex.getMessage());
         }
