@@ -13,6 +13,7 @@ public class PlatformPrincipalAuditEntity {
     @GenericGenerator(name="system-uuid", strategy="uuid")
     private String id;
     @Column(name="handoff_id", nullable=false, unique=true, length=255) private String handoffId;
+    @Column(name="support_grant_id", length=36) private String supportGrantId;
     @Column(name="platform_user_id", length=255) private String platformUserId;
     @Column(name="username", length=150) private String username;
     @Column(name="display_name", length=255) private String displayName;
