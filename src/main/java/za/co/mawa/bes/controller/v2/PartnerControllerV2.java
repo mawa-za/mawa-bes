@@ -89,6 +89,8 @@ public class PartnerControllerV2 {
             partnerOutboundDto.setPartnerId(partnerViewEntity.getPartnerId());
             partnerOutboundDto.setExistingPartner(existingPartner);
             partnerOutboundDto.setPartnerNo(partnerViewEntity.getPartnerNo());
+            partnerOutboundDto.setPartnerType(partnerViewEntity.getPartnerType());
+            partnerOutboundDto.setPartnerRole(partnerInboundDto.getPartnerRole());
             partnerOutboundDto.setIdentityType(partnerViewEntity.getIdentityType());
             partnerOutboundDto.setIdentityNumber(partnerViewEntity.getIdentityNumber());
             partnerOutboundDto.setName1(partnerViewEntity.getName1());
