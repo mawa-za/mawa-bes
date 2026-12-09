@@ -20,4 +20,20 @@ class ResellerRecurringBillingTermsTest {
         assertThrows(IllegalArgumentException.class, () -> new ResellerRecurringBillingTerms("Service", "MONTHLY", -1L, start, 30));
         assertThrows(IllegalArgumentException.class, () -> new ResellerRecurringBillingTerms("Service", "INVALID", 100L, start, 30));
     }
+    @Test void preservesOriginalAnchorAcrossClampedMonths() {
+        var terms = new ResellerRecurringBillingTerms("Service", "MONTHLY", 10000L, LocalDate.of(2028, 1, 31), 30);
+        assertEquals(LocalDate.of(2028, 2, 29), terms.period(1).start());
+        assertEquals(LocalDate.of(2028, 3, 30), terms.period(1).end());
+        assertEquals(LocalDate.of(2028, 3, 31), terms.period(2).start());
+        assertEquals(LocalDate.of(2028, 4, 30), terms.period(1).dueDate());
+        assertEquals(terms.period(1).end().plusDays(1), terms.period(2).start());
+    }
+    @Test void annualLeapAnchorAndInvalidIndices() {
+        var terms = new ResellerRecurringBillingTerms("Service", "ANNUAL", 10000L, LocalDate.of(2028, 2, 29), 0);
+        assertEquals(LocalDate.of(2029, 2, 28), terms.period(1).start());
+        assertEquals(LocalDate.of(2032, 2, 29), terms.period(4).start());
+        assertEquals(terms.period(4).invoiceDate(), terms.period(4).dueDate());
+        assertThrows(IllegalArgumentException.class, () -> terms.period(-1));
+        assertThrows(IllegalArgumentException.class, () -> terms.period(1201));
+    }
 }

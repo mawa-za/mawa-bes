@@ -12,6 +12,8 @@ import za.co.mawa.bes.configuration.context.UserContext;
 import za.co.mawa.bes.service.ResellerRecurringBillingTerms;
 import za.co.mawa.bes.service.TenantAdminService;
 import za.co.mawa.bes.service.UserAccessService;
+import za.co.mawa.bes.xero.XeroVatCalculation;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
@@ -132,7 +134,10 @@ public class ResellerRecurringBillingControllerV2 {
             @RequestHeader(value="X-Role", required=false) String role) {
         String assignment = authorize(clientId, actor, role);
         List<Map<String,Object>> rows = jdbc.queryForList("""
-            SELECT p.revision_id AS revisionId, r.product_id AS productId, r.partner_id AS partnerId,
+            SELECT p.revision_id AS revisionId, p.partner_number AS partnerNumber,
+                   p.description, p.cycle, p.price_cents AS priceCents,
+                   p.first_period_start AS firstPeriodStart, p.payment_terms_days AS paymentTermsDays,
+                   p.created_by AS createdBy, r.product_id AS productId, r.partner_id AS partnerId,
                    r.evidence_reference AS evidenceReference, r.verified_by AS verifiedBy,
                    r.verified_at AS verifiedAt
               FROM reseller_recurring_billing_proposal p
@@ -143,6 +148,97 @@ public class ResellerRecurringBillingControllerV2 {
         if (rows.isEmpty()) return Map.of("status", "NOT_CONFIGURED");
         Map<String,Object> result = new LinkedHashMap<>(rows.get(0));
         result.put("status", result.get("verifiedBy") == null ? "REVIEW_REQUIRED" : "MAPPING_REVIEWED_NOT_ACTIVE");
+        return result;
+    }
+
+    public record VatPreviewRequest(Integer periodIndex, String taxTreatment) {}
+    private record PreviewProposal(ResellerRecurringBillingTerms terms, String productId) {}
+    private record VatPolicy(String id, boolean registered, String defaultPricingMethod, BigDecimal standardRate) {}
+
+    /** Calculation only: no invoice number, invoice, ledger entry, activation or Xero message. */
+    @PostMapping("/proposals/{revisionId}/vat-preview")
+    public Map<String,Object> vatPreview(@PathVariable String clientId, @PathVariable long revisionId,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role,
+            @RequestBody VatPreviewRequest request) {
+        String assignment = authorize(clientId, actor, role);
+        if (request == null || request.periodIndex() == null || request.taxTreatment() == null)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Period index and explicit tax treatment required");
+        XeroVatCalculation.TaxTreatment treatment;
+        try {
+            treatment = XeroVatCalculation.TaxTreatment.valueOf(request.taxTreatment());
+            if (request.periodIndex() < 0 || request.periodIndex() > 1200)
+                throw new IllegalArgumentException("Period index out of range");
+        } catch (IllegalArgumentException ex) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid period index or tax treatment");
+        }
+        // Read a single latest, reviewed revision. No caller-supplied prices or customer IDs.
+        List<PreviewProposal> proposals = jdbc.query("""
+            SELECT p.description, p.cycle, p.price_cents, p.first_period_start,
+                   p.payment_terms_days, r.product_id
+              FROM reseller_recurring_billing_proposal p
+              JOIN reseller_recurring_billing_mapping_review r ON r.revision_id = p.revision_id
+                   AND r.assignment_id = p.assignment_id AND r.client_tenant_id = p.client_tenant_id
+                   AND r.partner_id = p.partner_id
+             WHERE p.revision_id = ? AND p.assignment_id = ? AND p.client_tenant_id = ?
+               AND NOT EXISTS (SELECT 1 FROM reseller_recurring_billing_proposal newer
+                   WHERE newer.assignment_id = p.assignment_id AND newer.client_tenant_id = p.client_tenant_id
+                     AND newer.revision_id > p.revision_id)
+               AND EXISTS (SELECT 1 FROM partner_view pv WHERE pv.partner_id = p.partner_id
+                   AND pv.partner_no = p.partner_number AND pv.partner_role = 'CUSTOMER')
+            """, (rs, i) -> new PreviewProposal(new ResellerRecurringBillingTerms(rs.getString("description"),
+                    rs.getString("cycle"), rs.getLong("price_cents"), rs.getObject("first_period_start", LocalDate.class),
+                    rs.getInt("payment_terms_days")), rs.getString("product_id")), revisionId, assignment, clientId);
+        if (proposals.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT,
+                "Latest independently reviewed customer mapping required");
+        PreviewProposal proposal = proposals.get(0);
+        ResellerRecurringBillingTerms.BillingPeriod period = proposal.terms().period(request.periodIndex());
+        LocalDate invoiceDate = period.invoiceDate();
+        Integer products = jdbc.queryForObject("""
+            SELECT COUNT(*) FROM product WHERE id = ? AND available_for_sale = TRUE
+                AND (valid_from IS NULL OR valid_from <= ?)
+                AND (valid_to IS NULL OR valid_to >= ?)
+            """, Integer.class, proposal.productId(), invoiceDate, invoiceDate);
+        if (products == null || products != 1) throw new ResponseStatusException(HttpStatus.CONFLICT,
+                "Reviewed product is not saleable on the indicative invoice date");
+        List<VatPolicy> policies = jdbc.query("""
+            SELECT id, vat_registered, default_pricing_method, standard_rate_percent FROM tenant_vat_policy
+             WHERE effective_from <= ? AND (effective_to IS NULL OR effective_to >= ?)
+            """, (rs, i) -> new VatPolicy(rs.getString("id"), rs.getBoolean("vat_registered"),
+                rs.getString("default_pricing_method"), rs.getBigDecimal("standard_rate_percent")), invoiceDate, invoiceDate);
+        if (policies.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT,
+                "Exactly one effective tenant VAT policy is required for the indicative invoice date");
+        VatPolicy policy = policies.get(0);
+        if ((policy.registered() && policy.standardRate() == null)
+                || (!policy.registered() && policy.standardRate() != null && policy.standardRate().signum() != 0))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Effective tenant VAT policy is incomplete or inconsistent");
+        BigDecimal standardRate = policy.standardRate() == null ? BigDecimal.ZERO : policy.standardRate();
+        XeroVatCalculation.Result amounts;
+        try {
+            // Phase 4 prices are expressly before tax, not tenant default inclusive prices.
+            // The chosen tax treatment is a scenario, not an approved tax classification.
+            amounts = XeroVatCalculation.calculate(BigDecimal.valueOf(proposal.terms().priceCents(), 2),
+                    standardRate, XeroVatCalculation.PricingMethod.EXCLUSIVE, treatment, policy.registered());
+        } catch (IllegalArgumentException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, ex.getMessage());
+        }
+        Map<String,Object> result = new LinkedHashMap<>();
+        result.put("status", "INDICATIVE_PREVIEW_ONLY");
+        result.put("revisionId", revisionId);
+        result.put("periodIndex", request.periodIndex());
+        result.put("periodStart", period.start());
+        result.put("periodEnd", period.end());
+        result.put("illustrativeInvoiceDate", invoiceDate);
+        result.put("illustrativeDueDate", period.dueDate());
+        result.put("currency", "ZAR");
+        result.put("netCents", amounts.net().movePointRight(2).longValueExact());
+        result.put("taxCents", amounts.tax().movePointRight(2).longValueExact());
+        result.put("totalCents", amounts.gross().movePointRight(2).longValueExact());
+        result.put("vatRatePercent", amounts.ratePercent());
+        result.put("taxTreatment", treatment.name());
+        result.put("vatRegistered", policy.registered());
+        result.put("vatPolicyId", policy.id());
+        result.put("pricingMethod", "EXCLUSIVE");
+        result.put("tenantDefaultPricingMethod", policy.defaultPricingMethod());
         return result;
     }
 

@@ -18,12 +18,25 @@ public record ResellerRecurringBillingTerms(String description, String cycle, Lo
             throw new IllegalArgumentException("Payment terms must be between 0 and 365 days");
         description = description.trim();
     }
-    public LocalDate nextBoundary() {
-        return firstPeriodStart.plusMonths(switch (cycle) {
+    private int monthsPerPeriod() {
+        return switch (cycle) {
             case "MONTHLY" -> 1; case "QUARTERLY" -> 3; case "SEMI_ANNUAL" -> 6; case "ANNUAL" -> 12;
             default -> throw new IllegalStateException("Unsupported billing frequency");
-        });
+        };
     }
-    public LocalDate periodEnd() { return nextBoundary().minusDays(1); }
-    public LocalDate previewDueDate() { return nextBoundary().plusDays(paymentTermsDays); }
+
+    /** Each boundary is derived from the original start, not the previous clamped date. */
+    public record BillingPeriod(LocalDate start, LocalDate end, LocalDate invoiceDate, LocalDate dueDate) {}
+
+    public BillingPeriod period(int index) {
+        if (index < 0 || index > 1200) throw new IllegalArgumentException("Period index must be between 0 and 1200");
+        long months = monthsPerPeriod();
+        LocalDate start = firstPeriodStart.plusMonths(months * index);
+        LocalDate next = firstPeriodStart.plusMonths(months * (index + 1L));
+        return new BillingPeriod(start, next.minusDays(1), next, next.plusDays(paymentTermsDays));
+    }
+
+    public LocalDate nextBoundary() { return period(0).invoiceDate(); }
+    public LocalDate periodEnd() { return period(0).end(); }
+    public LocalDate previewDueDate() { return period(0).dueDate(); }
 }
