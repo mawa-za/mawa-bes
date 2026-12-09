@@ -83,6 +83,69 @@ public class ResellerRecurringBillingControllerV2 {
         }
     }
 
+    public record MappingReview(String productCode, String evidenceReference) {}
+
+    /** Independent human verification of an immutable proposal, not contract activation. */
+    @PostMapping("/proposals/{revisionId}/verify-mapping")
+    public Map<String,Object> verifyMapping(@PathVariable String clientId, @PathVariable long revisionId,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role,
+            @RequestBody MappingReview review) {
+        String assignment = authorize(clientId, actor, role);
+        if (!access.hasPermission("reseller-recurring-billing-verify", role)) throw forbidden();
+        if (review == null || review.productCode() == null || review.productCode().isBlank()
+                || review.productCode().length() > 100 || review.evidenceReference() == null
+                || review.evidenceReference().isBlank() || review.evidenceReference().length() > 255)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Product code and customer mapping evidence reference required");
+        // Insert from authoritative local rows, never accept a partner ID or price from the reviewer.
+        // A unique revision key prevents two independent reviews from replacing one another.
+        int inserted;
+        try {
+            inserted = jdbc.update("""
+                INSERT INTO reseller_recurring_billing_mapping_review
+                    (revision_id, assignment_id, client_tenant_id, partner_id, product_id,
+                     evidence_reference, verified_by)
+                SELECT p.revision_id, p.assignment_id, p.client_tenant_id, p.partner_id, prod.id, ?, ?
+                  FROM reseller_recurring_billing_proposal p
+                  JOIN product prod ON prod.code = ? AND prod.available_for_sale = TRUE
+                 WHERE p.revision_id = ? AND p.assignment_id = ? AND p.client_tenant_id = ?
+                   AND LOWER(TRIM(p.created_by)) <> LOWER(TRIM(?))
+                   AND (prod.valid_from IS NULL OR prod.valid_from <= ?)
+                   AND (prod.valid_to IS NULL OR prod.valid_to >= ?)
+                   AND EXISTS (SELECT 1 FROM partner_view pv WHERE pv.partner_id = p.partner_id
+                       AND pv.partner_no = p.partner_number AND pv.partner_role = 'CUSTOMER')
+                   AND NOT EXISTS (SELECT 1 FROM reseller_recurring_billing_proposal newer
+                       WHERE newer.assignment_id = p.assignment_id AND newer.client_tenant_id = p.client_tenant_id
+                         AND newer.revision_id > p.revision_id)
+                """, review.evidenceReference().trim(), actor.getName(), review.productCode().trim(),
+                    revisionId, assignment, clientId, actor.getName(),
+                    LocalDate.now(ZoneId.of("Africa/Johannesburg")), LocalDate.now(ZoneId.of("Africa/Johannesburg")));
+        } catch (org.springframework.dao.DuplicateKeyException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Proposal already reviewed");
+        }
+        if (inserted != 1) throw new ResponseStatusException(HttpStatus.CONFLICT,
+                "Latest proposal, independent reviewer, current customer and saleable product required");
+        return Map.of("revisionId", revisionId, "status", "MAPPING_REVIEWED_NOT_ACTIVE");
+    }
+
+    @GetMapping("/mapping-review")
+    public Map<String,Object> mappingReview(@PathVariable String clientId, Authentication actor,
+            @RequestHeader(value="X-Role", required=false) String role) {
+        String assignment = authorize(clientId, actor, role);
+        List<Map<String,Object>> rows = jdbc.queryForList("""
+            SELECT p.revision_id AS revisionId, r.product_id AS productId, r.partner_id AS partnerId,
+                   r.evidence_reference AS evidenceReference, r.verified_by AS verifiedBy,
+                   r.verified_at AS verifiedAt
+              FROM reseller_recurring_billing_proposal p
+              LEFT JOIN reseller_recurring_billing_mapping_review r ON r.revision_id = p.revision_id
+             WHERE p.assignment_id = ? AND p.client_tenant_id = ?
+             ORDER BY p.revision_id DESC LIMIT 1
+            """, assignment, clientId);
+        if (rows.isEmpty()) return Map.of("status", "NOT_CONFIGURED");
+        Map<String,Object> result = new LinkedHashMap<>(rows.get(0));
+        result.put("status", result.get("verifiedBy") == null ? "REVIEW_REQUIRED" : "MAPPING_REVIEWED_NOT_ACTIVE");
+        return result;
+    }
+
     private String authorize(String clientId, Authentication actor, String role) {
         String tenant = TenantContext.getCurrentTenant();
         if (tenant == null || tenant.isBlank() || tenant.equals(clientId) || actor == null || !actor.isAuthenticated()
