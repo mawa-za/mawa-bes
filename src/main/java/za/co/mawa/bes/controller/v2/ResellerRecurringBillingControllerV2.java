@@ -3,6 +3,7 @@ package za.co.mawa.bes.controller.v2;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -54,10 +55,14 @@ public class ResellerRecurringBillingControllerV2 {
     }
 
     @PostMapping
+    @Transactional
     public Map<String,Object> save(@PathVariable String clientId, Authentication actor,
                                    @RequestHeader(value="X-Role", required=false) String role,
                                    @RequestBody Proposal request) {
         String assignment = authorize(clientId, actor, role);
+        lockClient(clientId);
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM reseller_recurring_billing_agreement WHERE client_tenant_id = ?", Integer.class, clientId) > 0)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Approved agreement amendments are not yet supported");
         try {
             if (request == null || request.partnerNumber() == null || request.partnerNumber().isBlank()
                     || request.partnerNumber().length() > 20)
@@ -89,11 +94,13 @@ public class ResellerRecurringBillingControllerV2 {
 
     /** Independent human verification of an immutable proposal, not contract activation. */
     @PostMapping("/proposals/{revisionId}/verify-mapping")
+    @Transactional
     public Map<String,Object> verifyMapping(@PathVariable String clientId, @PathVariable long revisionId,
             Authentication actor, @RequestHeader(value="X-Role", required=false) String role,
             @RequestBody MappingReview review) {
         String assignment = authorize(clientId, actor, role);
         if (!access.hasPermission("reseller-recurring-billing-verify", role)) throw forbidden();
+        lockClient(clientId);
         if (review == null || review.productCode() == null || review.productCode().isBlank()
                 || review.productCode().length() > 100 || review.evidenceReference() == null
                 || review.evidenceReference().isBlank() || review.evidenceReference().length() > 255)
@@ -240,6 +247,118 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("pricingMethod", "EXCLUSIVE");
         result.put("tenantDefaultPricingMethod", policy.defaultPricingMethod());
         return result;
+    }
+
+    // A tenant-local client mutex serializes proposal, mapping and agreement writes.
+    // No remote assignment lock is implied; posting remains disabled.
+    private void lockClient(String clientId) {
+        jdbc.update("""
+            INSERT INTO reseller_recurring_billing_client_lock(client_tenant_id) VALUES (?)
+            ON DUPLICATE KEY UPDATE client_tenant_id = client_tenant_id
+            """, clientId);
+        jdbc.queryForObject("SELECT client_tenant_id FROM reseller_recurring_billing_client_lock WHERE client_tenant_id = ? FOR UPDATE",
+                String.class, clientId);
+    }
+
+    public record AgreementApproval(String taxTreatment, String evidenceReference) {}
+
+    @PostMapping("/proposals/{revisionId}/approve-agreement")
+    @Transactional
+    public Map<String,Object> approveAgreement(@PathVariable String clientId, @PathVariable long revisionId,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role,
+            @RequestBody AgreementApproval request) {
+        String assignment = authorize(clientId, actor, role);
+        if (!access.hasPermission("reseller-recurring-billing-approve", role)) throw forbidden();
+        if (request == null || request.evidenceReference() == null || request.evidenceReference().isBlank()
+                || request.evidenceReference().length() > 255 || request.taxTreatment() == null)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Agreement approval evidence and tax treatment required");
+        lockClient(clientId);
+        // Approver must be independent of both proposal author and mapping reviewer.
+        List<Map<String,Object>> eligible = jdbc.queryForList("""
+            SELECT p.first_period_start AS startDate
+            FROM reseller_recurring_billing_proposal p
+            JOIN reseller_recurring_billing_mapping_review r ON r.revision_id = p.revision_id
+                AND r.assignment_id = p.assignment_id AND r.client_tenant_id = p.client_tenant_id
+                AND r.partner_id = p.partner_id
+            WHERE p.revision_id = ? AND p.assignment_id = ? AND p.client_tenant_id = ?
+                AND LOWER(TRIM(p.created_by)) <> LOWER(TRIM(?))
+                AND LOWER(TRIM(r.verified_by)) <> LOWER(TRIM(?))
+            """, revisionId, assignment, clientId, actor.getName(), actor.getName());
+        if (eligible.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT,
+                "Independent agreement approver required");
+        // Reuse latest-revision, product, customer and effective VAT validation.
+        Map<String,Object> preview = vatPreview(clientId, revisionId, actor, role,
+                new VatPreviewRequest(0, request.taxTreatment()));
+        LocalDate start = (LocalDate) preview.get("periodStart");
+        if (start.isBefore(LocalDate.now(ZoneId.of("Africa/Johannesburg"))))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Historical agreement start requires a separate migration process");
+        try {
+            jdbc.update("""
+                INSERT INTO reseller_recurring_billing_agreement
+                    (revision_id, assignment_id, client_tenant_id, effective_from, tax_treatment,
+                     evidence_reference, approved_by)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, revisionId, assignment, clientId, start, preview.get("taxTreatment"),
+                    request.evidenceReference().trim(), actor.getName());
+        } catch (org.springframework.dao.DuplicateKeyException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Client already has an approved agreement; amendment workflow not yet available");
+        }
+        return Map.of("revisionId", revisionId, "status", "APPROVED_POSTING_DISABLED", "effectiveFrom", start);
+    }
+
+    @GetMapping("/agreement")
+    public Map<String,Object> agreement(@PathVariable String clientId, Authentication actor,
+            @RequestHeader(value="X-Role", required=false) String role) {
+        String assignment = authorize(clientId, actor, role);
+        List<Map<String,Object>> rows = jdbc.queryForList("""
+            SELECT revision_id AS revisionId, effective_from AS effectiveFrom, tax_treatment AS taxTreatment,
+                   approved_by AS approvedBy, approved_at AS approvedAt, status
+            FROM reseller_recurring_billing_agreement WHERE client_tenant_id = ? AND assignment_id = ?
+            """, clientId, assignment);
+        return rows.isEmpty() ? Map.of("status", "NOT_APPROVED") : rows.get(0);
+    }
+
+    /** Persist a due-period calculation snapshot, without allocating an invoice number or posting. */
+    @PostMapping("/agreement/prepare-next-period")
+    @Transactional
+    public Map<String,Object> prepareNextPeriod(@PathVariable String clientId, Authentication actor,
+            @RequestHeader(value="X-Role", required=false) String role) {
+        String assignment = authorize(clientId, actor, role);
+        if (!access.hasPermission("reseller-recurring-billing-approve", role)) throw forbidden();
+        lockClient(clientId);
+        List<Map<String,Object>> agreements = jdbc.queryForList("""
+            SELECT revision_id AS revisionId, tax_treatment AS taxTreatment
+            FROM reseller_recurring_billing_agreement WHERE client_tenant_id = ? AND assignment_id = ?
+                AND status = 'APPROVED_POSTING_DISABLED'
+            """, clientId, assignment);
+        if (agreements.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "Approved agreement required");
+        long revision = ((Number) agreements.get(0).get("revisionId")).longValue();
+        // Do not advance to another period while a prior period has not been posted.
+        List<Map<String,Object>> existing = jdbc.queryForList("""
+            SELECT period_index AS periodIndex, period_start AS periodStart, period_end AS periodEnd,
+                   invoice_date AS invoiceDate, due_date AS dueDate, net_cents AS netCents,
+                   tax_cents AS taxCents, total_cents AS totalCents, status
+            FROM reseller_recurring_billing_period WHERE revision_id = ? AND status = 'PREPARED_NOT_POSTED'
+            ORDER BY period_index LIMIT 1
+            """, revision);
+        if (!existing.isEmpty()) return existing.get(0);
+        Integer index = jdbc.queryForObject("SELECT COALESCE(MAX(period_index) + 1, 0) FROM reseller_recurring_billing_period WHERE revision_id = ?", Integer.class, revision);
+        Map<String,Object> preview = vatPreview(clientId, revision, actor, role,
+                new VatPreviewRequest(index, (String) agreements.get(0).get("taxTreatment")));
+        LocalDate invoiceDate = (LocalDate) preview.get("illustrativeInvoiceDate");
+        if (invoiceDate.isAfter(LocalDate.now(ZoneId.of("Africa/Johannesburg"))))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Billing period is not due");
+        jdbc.update("""
+            INSERT INTO reseller_recurring_billing_period
+              (revision_id, period_index, period_start, period_end, invoice_date, due_date,
+               net_cents, tax_cents, total_cents, vat_policy_id, vat_rate_percent, tax_treatment, prepared_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, revision, index, preview.get("periodStart"), preview.get("periodEnd"), invoiceDate,
+                preview.get("illustrativeDueDate"), preview.get("netCents"), preview.get("taxCents"),
+                preview.get("totalCents"), preview.get("vatPolicyId"), preview.get("vatRatePercent"),
+                preview.get("taxTreatment"), actor.getName());
+        preview.put("status", "PREPARED_NOT_POSTED");
+        return preview;
     }
 
     private String authorize(String clientId, Authentication actor, String role) {
