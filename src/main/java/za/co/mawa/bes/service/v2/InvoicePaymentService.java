@@ -57,6 +57,8 @@ public class InvoicePaymentService {
 
         InvoiceEntity invoice = invoiceRepository.findByIdForUpdate(invoiceId.trim())
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
+        if (za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoice payment capture is disabled");
         String currentStatus = normalize(invoice.getStatus());
         if (!("ISSUED".equals(currentStatus)
                 || "PARTIALLY_PAID".equals(currentStatus)

@@ -82,6 +82,9 @@ public class XeroInvoicePushService {
         InvoiceEntity invoice = invoiceRepository.findByIdWithLines(invoiceId)
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
 
+        if (za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoice posting is disabled");
+
         if ("RECONCILIATION_REQUIRED".equalsIgnoreCase(invoice.getIntegrationStatus())) {
             throw new XeroAmbiguousResponseException(
                     "Invoice requires Xero reconciliation before any further write: " + invoiceId);

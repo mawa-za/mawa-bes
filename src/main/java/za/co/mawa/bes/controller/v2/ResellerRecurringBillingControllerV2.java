@@ -21,7 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Tenant-local, append-only retail billing proposals. Never generates invoices. */
+/** Tenant-local, append-only retail billing proposals. Draft generation is opt-in; issuance remains disabled. */
 @RestController
 @RequestMapping("/v2/reseller-portal/clients/{clientId}/recurring-billing")
 public class ResellerRecurringBillingControllerV2 {
@@ -29,6 +29,12 @@ public class ResellerRecurringBillingControllerV2 {
     private final UserAccessService access;
     private final ObjectMapper json;
     private final JdbcTemplate jdbc;
+    @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.service.InvoiceService invoices;
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-draft-enabled:false}")
+    private boolean draftEnabled;
+    @jakarta.persistence.PersistenceContext
+    private jakarta.persistence.EntityManager entityManager;
 
     public ResellerRecurringBillingControllerV2(TenantAdminService admin, UserAccessService access,
                                                  ObjectMapper json, JdbcTemplate jdbc) {
@@ -315,7 +321,10 @@ public class ResellerRecurringBillingControllerV2 {
                    approved_by AS approvedBy, approved_at AS approvedAt, status
             FROM reseller_recurring_billing_agreement WHERE client_tenant_id = ? AND assignment_id = ?
             """, clientId, assignment);
-        return rows.isEmpty() ? Map.of("status", "NOT_APPROVED") : rows.get(0);
+        Map<String,Object> result = rows.isEmpty() ? new LinkedHashMap<>(Map.of("status", "NOT_APPROVED"))
+                : new LinkedHashMap<>(rows.get(0));
+        result.put("draftCreationAllowed", draftEnabled && access.hasPermission("reseller-recurring-billing-create-draft", role));
+        return result;
     }
 
     /** Persist a due-period calculation snapshot, without allocating an invoice number or posting. */
@@ -337,8 +346,8 @@ public class ResellerRecurringBillingControllerV2 {
         List<Map<String,Object>> existing = jdbc.queryForList("""
             SELECT period_index AS periodIndex, period_start AS periodStart, period_end AS periodEnd,
                    invoice_date AS invoiceDate, due_date AS dueDate, net_cents AS netCents,
-                   tax_cents AS taxCents, total_cents AS totalCents, status
-            FROM reseller_recurring_billing_period WHERE revision_id = ? AND status = 'PREPARED_NOT_POSTED'
+                   tax_cents AS taxCents, total_cents AS totalCents, status, invoice_id AS invoiceId
+            FROM reseller_recurring_billing_period WHERE revision_id = ? AND status IN ('PREPARED_NOT_POSTED','DRAFT_CREATED')
             ORDER BY period_index LIMIT 1
             """, revision);
         if (!existing.isEmpty()) return existing.get(0);
@@ -359,6 +368,101 @@ public class ResellerRecurringBillingControllerV2 {
                 preview.get("taxTreatment"), actor.getName());
         preview.put("status", "PREPARED_NOT_POSTED");
         return preview;
+    }
+
+    /** Create only a local draft; no issuance, external posting or period advancement. */
+    @PostMapping("/agreement/periods/{periodIndex}/create-draft")
+    @Transactional
+    public Map<String,Object> createDraft(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role) {
+        String assignment = authorize(clientId, actor, role);
+        if (!draftEnabled || !access.hasPermission("reseller-recurring-billing-create-draft", role)) throw forbidden();
+        assertSharedTenantTransaction();
+        lockClient(clientId);
+        List<Map<String,Object>> rows = jdbc.queryForList("""
+            SELECT l.*, p.partner_id, p.description, r.product_id
+            FROM reseller_recurring_billing_period l
+            JOIN reseller_recurring_billing_agreement a ON a.revision_id = l.revision_id
+            JOIN reseller_recurring_billing_proposal p ON p.revision_id = a.revision_id
+            JOIN reseller_recurring_billing_mapping_review r ON r.revision_id = a.revision_id
+            WHERE a.client_tenant_id = ? AND a.assignment_id = ? AND l.period_index = ?
+              AND a.status = 'APPROVED_POSTING_DISABLED'
+            FOR UPDATE
+            """, clientId, assignment, periodIndex);
+        if (rows.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "Prepared period required");
+        Map<String,Object> row = rows.get(0);
+        if ("DRAFT_CREATED".equals(row.get("status")) && row.get("invoice_id") != null) {
+            String invoiceId = row.get("invoice_id").toString();
+            var existing = invoices.getInvoice(invoiceId).orElseThrow(() -> new IllegalStateException("Linked draft is missing"));
+            if (!za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equals(existing.getSourceType())
+                    || !"DRAFT".equals(existing.getStatus()))
+                throw new IllegalStateException("Linked recurring invoice requires reconciliation");
+            return Map.of("status", "DRAFT_CREATED", "invoiceId", invoiceId);
+        }
+        if (!"PREPARED_NOT_POSTED".equals(row.get("status")) || row.get("invoice_id") != null)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Period cannot generate a draft");
+        long revision = ((Number) row.get("revision_id")).longValue();
+        Map<String,Object> preview = vatPreview(clientId, revision, actor, role,
+                new VatPreviewRequest(periodIndex, (String) row.get("tax_treatment")));
+        long net = ((Number) row.get("net_cents")).longValue();
+        long tax = ((Number) row.get("tax_cents")).longValue();
+        long total = ((Number) row.get("total_cents")).longValue();
+        LocalDate date = LocalDate.parse(row.get("invoice_date").toString());
+        LocalDate due = LocalDate.parse(row.get("due_date").toString());
+        if (net != ((Number) preview.get("netCents")).longValue()
+                || tax != ((Number) preview.get("taxCents")).longValue()
+                || total != ((Number) preview.get("totalCents")).longValue()
+                || !row.get("vat_policy_id").equals(preview.get("vatPolicyId"))
+                || new BigDecimal(row.get("vat_rate_percent").toString()).compareTo((BigDecimal) preview.get("vatRatePercent")) != 0
+                || !date.equals(preview.get("illustrativeInvoiceDate")) || !due.equals(preview.get("illustrativeDueDate"))
+                || date.isAfter(LocalDate.now(ZoneId.of("Africa/Johannesburg"))))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Prepared calculation changed; manual review required");
+        var invoice = new za.co.mawa.bes.entity.InvoiceEntity();
+        invoice.setSourceType(za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE);
+        invoice.setSourceId(java.util.UUID.nameUUIDFromBytes((revision + ":" + periodIndex)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString());
+        invoice.setPartnerId((String) row.get("partner_id"));
+        invoice.setInvoiceDate(date); invoice.setDueDate(due); invoice.setStatus("DRAFT");
+        invoice.setSubtotalCents(net); invoice.setTaxCents(tax); invoice.setTotalCents(total);
+        String userId = UserContext.getCurrentUserId();
+        if (userId == null || userId.isBlank() || userId.length() > 36) throw forbidden();
+        invoice.setCreatedBy(userId); invoice.setCurrency("ZAR");
+        invoice.setVatPricingMethodSnapshot("EXCLUSIVE");
+        invoice.setVatRegisteredSnapshot((Boolean) preview.get("vatRegistered"));
+        invoice.setVatPolicyCapturedAt(java.time.LocalDateTime.now());
+        var line = new za.co.mawa.bes.entity.InvoiceLineEntity();
+        line.setProductId((String) row.get("product_id")); line.setDescription((String) row.get("description"));
+        line.setQuantity(1.0); line.setUnitPriceCents(net); line.setSubtotalCents(net);
+        line.setTaxCents(tax); line.setTotalCents(total);
+        line.setVatTreatmentSnapshot((String) row.get("tax_treatment"));
+        line.setVatRatePercentSnapshot((BigDecimal) preview.get("vatRatePercent"));
+        invoice.getLines().add(line);
+        var saved = invoices.createRecurringDraft(invoice);
+        assertSharedTenantTransaction();
+        if (jdbc.update("""
+            UPDATE reseller_recurring_billing_period SET invoice_id = ?, status = 'DRAFT_CREATED'
+            WHERE revision_id = ? AND period_index = ? AND status = 'PREPARED_NOT_POSTED' AND invoice_id IS NULL
+            """, saved.getId(), revision, periodIndex) != 1)
+            throw new IllegalStateException("Billing period link failed");
+        return Map.of("status", "DRAFT_CREATED", "invoiceId", saved.getId());
+    }
+
+    /** Fail closed if JDBC and Hibernate are not using the same tenant-local database transaction. */
+    private void assertSharedTenantTransaction() {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("Billing draft requires an active transaction");
+        String tenant = TenantContext.getCurrentTenant();
+        String jpaConnection = entityManager.unwrap(org.hibernate.Session.class).doReturningWork(connection -> {
+            try (var statement = connection.createStatement();
+                 var result = statement.executeQuery("SELECT DATABASE(), CONNECTION_ID(), @@autocommit")) {
+                if (!result.next() || !tenant.equals(result.getString(1)) || connection.getAutoCommit())
+                    throw new IllegalStateException("Hibernate tenant transaction not established");
+                return result.getString(2);
+            }
+        });
+        String jdbcConnection = jdbc.queryForObject("SELECT CONNECTION_ID() FROM DUAL WHERE DATABASE() = ? AND @@autocommit = 0", String.class, tenant);
+        if (!jpaConnection.equals(jdbcConnection))
+            throw new IllegalStateException("Billing JDBC and JPA do not share the same transaction");
     }
 
     private String authorize(String clientId, Authentication actor, String role) {

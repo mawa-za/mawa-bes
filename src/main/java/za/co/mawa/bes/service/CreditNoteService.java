@@ -45,6 +45,8 @@ public class CreditNoteService {
     public Map<String, Object> issue(String invoiceId, CreditNoteIssueRequestDto request, String userId) {
         InvoiceEntity invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
+        if (InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoice crediting is disabled");
         if (request == null || !StringUtils.hasText(request.getReason())) {
             throw new IllegalArgumentException("A credit note reason is required");
         }
