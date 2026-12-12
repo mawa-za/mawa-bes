@@ -37,6 +37,12 @@ public class ResellerRecurringBillingControllerV2 {
     private RecurringXeroPostingService recurringXero;
     @org.springframework.beans.factory.annotation.Autowired
     private za.co.mawa.bes.xero.RecurringInvoiceEmailService recurringEmail;
+    @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.xero.RecurringBillingReadinessService readiness;
+    @org.springframework.beans.factory.annotation.Autowired
+    private RecurringXeroPostingJournal postingJournal;
+    @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.service.v2.BankTransactionService bankTransactions;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-draft-enabled:false}")
     private boolean draftEnabled;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-local-issue-enabled:false}")
@@ -355,6 +361,11 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("xeroTestAllowed", xeroTestAllowed);
         result.put("emailTestAllowed", xeroTestAllowed && recurringEmail != null && recurringEmail.available()
                 && access.hasPermission("reseller-recurring-billing-email-test", role));
+        result.put("recipientReviewAllowed", xeroTestAllowed && readiness != null && readiness.available()
+                && access.hasPermission("reseller-recurring-billing-recipient-review", role));
+        result.put("paymentPreviewAllowed", xeroTestAllowed && readiness != null && readiness.available()
+                && access.hasPermission("reseller-recurring-billing-payment-preview", role)
+                && access.hasPermission("bank-deposit-reconcile", role) && access.hasWorkcentreAccess("bank-transactions",role));
         if (xeroTestAllowed && !rows.isEmpty()) {
             result.put("xeroEligiblePeriods", jdbc.queryForList("""
                 SELECT l.period_index AS periodIndex, l.invoice_id AS invoiceId,
@@ -675,6 +686,45 @@ public class ResellerRecurringBillingControllerV2 {
         var selection=emailSelection(clientId,periodIndex,actor,role,request);
         return recurringEmail.status(selection,emailCoverage(selection,actor,role));
     }
+    public record ReadinessRequest(String invoiceId,String recipientHash,String evidenceReference,String depositId) { }
+
+    private RecurringXeroPostingJournal.Selection readinessSelection(String clientId,int periodIndex,Authentication actor,String role,
+                                                                     ReadinessRequest request,String permission) {
+        if(request==null || readiness==null || !readiness.available() || !access.hasPermission(permission,role)) throw forbidden();
+        var selection=xeroSelection(clientId,periodIndex,actor,role,new XeroPostingRequest(request.invoiceId(),null,null));
+        if(!"POSTED".equals(recurringXero.status(selection).get("status")))
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Confirmed Xero posting required");
+        var posted=postingJournal.postedSnapshot(selection);
+        xeroCoverage(selection,actor,role).accept(posted.snapshot().start());
+        return selection;
+    }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-recipient-preview")
+    public Map<String,Object> recipientPreview(@PathVariable String clientId,@PathVariable int periodIndex,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody ReadinessRequest request) {
+        return readiness.recipient(readinessSelection(clientId,periodIndex,actor,role,request,"reseller-recurring-billing-recipient-review"),null,null,false);
+    }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-recipient-verify")
+    public Map<String,Object> recipientVerify(@PathVariable String clientId,@PathVariable int periodIndex,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody ReadinessRequest request) {
+        return readiness.recipient(readinessSelection(clientId,periodIndex,actor,role,request,"reseller-recurring-billing-recipient-review"),
+                request.recipientHash(),request.evidenceReference(),true);
+    }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-payment-preview")
+    public Map<String,Object> paymentPreview(@PathVariable String clientId,@PathVariable int periodIndex,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody ReadinessRequest request) {
+        if(!access.hasPermission("bank-deposit-reconcile",role) || !access.hasWorkcentreAccess("bank-transactions",role)) throw forbidden();
+        var selection=readinessSelection(clientId,periodIndex,actor,role,request,"reseller-recurring-billing-payment-preview");
+        var snapshot=postingJournal.postedSnapshot(selection).snapshot();
+        za.co.mawa.bes.service.v2.BankTransactionService.parseId(request.depositId());
+        var deposit=bankTransactions.get(request.depositId());
+        if(deposit.depositId()==null || deposit.date()==null) throw new ResponseStatusException(HttpStatus.CONFLICT,"Current bank credit required");
+        boolean candidate=za.co.mawa.bes.xero.RecurringBillingReadinessRules.fullCreditCandidate(snapshot.total(),deposit.amountCents(),
+                deposit.availableCents(),deposit.date(),snapshot.date(),LocalDate.now(ZoneId.of("Africa/Johannesburg")),deposit.reference(),snapshot.invoiceNo());
+        return Map.of("invoiceId",selection.invoiceId(),"testOnly",true,"status","PAYMENT_PREVIEW_ONLY","depositId",deposit.depositId(),
+                "depositDate",deposit.date(),"invoiceTotalCents",snapshot.total(),"availableCents",deposit.availableCents(),
+                "exactCandidate",candidate,"allocationAllowed",false);
+    }
+
     private RecurringXeroPostingJournal.Selection emailSelection(String clientId,int periodIndex,Authentication actor,String role,EmailTestRequest request) {
         if (request==null || !access.hasPermission("reseller-recurring-billing-email-test",role)) throw forbidden();
         return xeroSelection(clientId,periodIndex,actor,role,new XeroPostingRequest(request.invoiceId(),null,null));
