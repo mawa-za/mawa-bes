@@ -35,6 +35,8 @@ public class ResellerRecurringBillingControllerV2 {
     private boolean draftEnabled;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-local-issue-enabled:false}")
     private boolean localIssueEnabled;
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-catchup-tenants:}")
+    private String catchupTenants = "";
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
@@ -175,6 +177,11 @@ public class ResellerRecurringBillingControllerV2 {
     public Map<String,Object> vatPreview(@PathVariable String clientId, @PathVariable long revisionId,
             Authentication actor, @RequestHeader(value="X-Role", required=false) String role,
             @RequestBody VatPreviewRequest request) {
+        return calculatePreview(clientId, revisionId, actor, role, request, null);
+    }
+
+    private Map<String,Object> calculatePreview(String clientId, long revisionId, Authentication actor, String role,
+            VatPreviewRequest request, LocalDate actualDate) {
         String assignment = authorize(clientId, actor, role);
         if (request == null || request.periodIndex() == null || request.taxTreatment() == null)
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Period index and explicit tax treatment required");
@@ -207,7 +214,7 @@ public class ResellerRecurringBillingControllerV2 {
                 "Latest independently reviewed customer mapping required");
         PreviewProposal proposal = proposals.get(0);
         ResellerRecurringBillingTerms.BillingPeriod period = proposal.terms().period(request.periodIndex());
-        LocalDate invoiceDate = period.invoiceDate();
+        LocalDate invoiceDate = actualDate == null ? period.invoiceDate() : actualDate;
         Integer products = jdbc.queryForObject("""
             SELECT COUNT(*) FROM product WHERE id = ? AND available_for_sale = TRUE
                 AND (valid_from IS NULL OR valid_from <= ?)
@@ -243,7 +250,7 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("periodStart", period.start());
         result.put("periodEnd", period.end());
         result.put("illustrativeInvoiceDate", invoiceDate);
-        result.put("illustrativeDueDate", period.dueDate());
+        result.put("illustrativeDueDate", invoiceDate.plusDays(proposal.terms().paymentTermsDays()));
         result.put("currency", "ZAR");
         result.put("netCents", amounts.net().movePointRight(2).longValueExact());
         result.put("taxCents", amounts.tax().movePointRight(2).longValueExact());
@@ -328,14 +335,20 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("draftCreationAllowed", draftEnabled && access.hasPermission("reseller-recurring-billing-create-draft", role));
         if (!rows.isEmpty()) {
             List<Map<String,Object>> last = jdbc.queryForList("""
-                SELECT period_index AS periodIndex, invoice_id AS invoiceId, status, local_issued_at AS localIssuedAt
+                SELECT period_index AS periodIndex, invoice_id AS invoiceId, status, local_issued_at AS localIssuedAt, actual_invoice_date AS actualInvoiceDate, actual_due_date AS actualDueDate
                 FROM reseller_recurring_billing_period WHERE revision_id = ? AND status = 'LOCAL_ISSUED'
                 ORDER BY period_index DESC LIMIT 1
                 """, rows.get(0).get("revisionId"));
             if (!last.isEmpty()) result.put("lastLocalIssue", last.get(0));
         }
         result.put("localIssueAllowed", draftEnabled && localIssueEnabled && access.hasPermission("reseller-recurring-billing-issue-local", role));
+        result.put("issuanceBusinessDate", LocalDate.now(ZoneId.of("Africa/Johannesburg")));
+        result.put("historicalIssueAllowed", catchupAllowed());
         return result;
+    }
+
+    private boolean catchupAllowed() {
+        return za.co.mawa.bes.service.RecurringIssueDates.allowed(catchupTenants, TenantContext.getCurrentTenant());
     }
 
     /** Persist a due-period calculation snapshot, without allocating an invoice number or posting. */
@@ -460,7 +473,9 @@ public class ResellerRecurringBillingControllerV2 {
         return Map.of("status", "DRAFT_CREATED", "invoiceId", saved.getId());
     }
 
-    public record LocalIssueRequest(String evidenceReference, String invoiceId) {}
+    public record LocalIssueRequest(String evidenceReference, String invoiceId, LocalDate confirmedIssueDate) {
+        public LocalIssueRequest(String evidenceReference, String invoiceId) { this(evidenceReference, invoiceId, null); }
+    }
 
     /** Test-only local issuance. Never queues Xero, sends mail or enables payments. */
     @PostMapping("/agreement/periods/{periodIndex}/issue-local")
@@ -496,9 +511,12 @@ public class ResellerRecurringBillingControllerV2 {
         if (invoice == null || !za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equals(invoice.getSourceType()))
             throw new IllegalStateException("Linked recurring invoice missing or inconsistent");
         if ("LOCAL_ISSUED".equals(row.get("status"))) {
-            if (!"ISSUED".equals(invoice.getStatus()) || row.get("local_issued_at") == null)
+            if (!"ISSUED".equals(invoice.getStatus()) || row.get("local_issued_at") == null
+                    || row.get("actual_invoice_date") == null || row.get("actual_due_date") == null
+                    || !invoice.getInvoiceDate().toString().equals(row.get("actual_invoice_date").toString())
+                    || !invoice.getDueDate().toString().equals(row.get("actual_due_date").toString()))
                 throw new IllegalStateException("Local issuance requires reconciliation");
-            return Map.of("status", "LOCAL_ISSUED", "invoiceId", invoiceId);
+            return Map.of("status", "LOCAL_ISSUED", "invoiceId", invoiceId, "actualInvoiceDate", row.get("actual_invoice_date").toString(), "actualDueDate", row.get("actual_due_date").toString());
         }
         if (!"DRAFT_CREATED".equals(row.get("status")) || !"DRAFT".equals(invoice.getStatus()))
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Period has no unissued draft");
@@ -509,9 +527,14 @@ public class ResellerRecurringBillingControllerV2 {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Earlier periods require reconciliation");
         LocalDate date = LocalDate.parse(row.get("invoice_date").toString());
         LocalDate due = LocalDate.parse(row.get("due_date").toString());
-        // Do not silently backdate a tax invoice or alter the approved VAT snapshot.
-        if (!date.equals(LocalDate.now(ZoneId.of("Africa/Johannesburg"))))
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Local issuance requires today's billing date; historical date resolution is not supported");
+        LocalDate today = LocalDate.now(ZoneId.of("Africa/Johannesburg"));
+        za.co.mawa.bes.service.RecurringIssueDates dates;
+        try {
+            dates = za.co.mawa.bes.service.RecurringIssueDates.resolve(date, due, today,
+                    request.confirmedIssueDate(), catchupAllowed());
+        } catch (IllegalArgumentException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, ex.getMessage());
+        }
         Map<String,Object> preview = vatPreview(clientId, revision, actor, role,
                 new VatPreviewRequest(periodIndex, (String) row.get("tax_treatment")));
         long net = ((Number) row.get("net_cents")).longValue();
@@ -548,6 +571,21 @@ public class ResellerRecurringBillingControllerV2 {
                 || line.getVatRatePercentSnapshot() == null
                 || line.getVatRatePercentSnapshot().compareTo((BigDecimal) preview.get("vatRatePercent")) != 0)
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Draft invoice line changed; reconciliation required");
+        if (!date.equals(dates.invoiceDate())) {
+            Map<String,Object> current = calculatePreview(clientId, revision, actor, role,
+                    new VatPreviewRequest(periodIndex, (String) row.get("tax_treatment")), dates.invoiceDate());
+            // Fail closed on any tax-policy change; never silently change approved financial amounts.
+            if (!java.util.Objects.equals(preview.get("vatPolicyId"), current.get("vatPolicyId"))
+                    || !java.util.Objects.equals(preview.get("vatRegistered"), current.get("vatRegistered"))
+                    || !java.util.Objects.equals(preview.get("vatRatePercent"), current.get("vatRatePercent"))
+                    || !java.util.Objects.equals(preview.get("netCents"), current.get("netCents"))
+                    || !java.util.Objects.equals(preview.get("taxCents"), current.get("taxCents"))
+                    || !java.util.Objects.equals(preview.get("totalCents"), current.get("totalCents"))
+                    || !dates.dueDate().equals(current.get("illustrativeDueDate")))
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Current tax policy or calculation changed; manual reconciliation required");
+        }
+        invoice.setInvoiceDate(dates.invoiceDate());
+        invoice.setDueDate(dates.dueDate());
         invoice.setStatus("ISSUED");
         invoice.setUpdatedBy(issuer);
         invoice.setUpdatedAt(java.time.LocalDateTime.now());
@@ -555,11 +593,11 @@ public class ResellerRecurringBillingControllerV2 {
         assertSharedTenantTransaction();
         if (jdbc.update("""
             UPDATE reseller_recurring_billing_period SET status = 'LOCAL_ISSUED', local_issued_by = ?,
-                local_issued_at = CURRENT_TIMESTAMP, local_issue_evidence = ?
+                local_issued_at = CURRENT_TIMESTAMP, local_issue_evidence = ?, actual_invoice_date = ?, actual_due_date = ?
             WHERE revision_id = ? AND period_index = ? AND invoice_id = ? AND status = 'DRAFT_CREATED'
-            """, issuer, request.evidenceReference().trim(), revision, periodIndex, invoiceId) != 1)
+            """, issuer, request.evidenceReference().trim(), dates.invoiceDate(), dates.dueDate(), revision, periodIndex, invoiceId) != 1)
             throw new IllegalStateException("Local issuance ledger update failed");
-        return Map.of("status", "LOCAL_ISSUED", "invoiceId", invoiceId);
+        return Map.of("status", "LOCAL_ISSUED", "invoiceId", invoiceId, "actualInvoiceDate", dates.invoiceDate(), "actualDueDate", dates.dueDate());
     }
 
     /** Fail closed if JDBC and Hibernate are not using the same tenant-local database transaction. */
