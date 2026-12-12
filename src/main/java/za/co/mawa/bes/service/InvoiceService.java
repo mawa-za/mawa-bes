@@ -168,6 +168,16 @@ public class InvoiceService {
     }
 
     @Transactional(readOnly = true)
+    public ByteArrayOutputStream generateRecurringTestInvoicePdf(String invoiceId) {
+        InvoiceEntity invoice=invoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new NoSuchElementException("Invoice not found"));
+        if (!RECURRING_SOURCE.equals(invoice.getSourceType()) || !"ISSUED".equals(invoice.getStatus())
+                || !"POSTED".equals(invoice.getIntegrationStatus()) || invoice.getXeroInvoiceId()==null)
+            throw new IllegalStateException("Confirmed recurring invoice required");
+        return invoicePDFService.generateInvoicePdf(invoice,true);
+    }
+
+    @Transactional(readOnly = true)
     public ByteArrayOutputStream generateInvoicePdf(String invoiceId) {
         if (invoiceId == null || invoiceId.isBlank()) {
             throw new IllegalArgumentException("Invoice ID is required");

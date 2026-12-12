@@ -35,6 +35,8 @@ public class ResellerRecurringBillingControllerV2 {
     private za.co.mawa.bes.service.InvoiceService invoices;
     @org.springframework.beans.factory.annotation.Autowired
     private RecurringXeroPostingService recurringXero;
+    @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.xero.RecurringInvoiceEmailService recurringEmail;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-draft-enabled:false}")
     private boolean draftEnabled;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-local-issue-enabled:false}")
@@ -351,6 +353,8 @@ public class ResellerRecurringBillingControllerV2 {
         boolean xeroTestAllowed = recurringXero != null && access.hasPermission("reseller-recurring-billing-xero-test", role)
                 && recurringXero.available();
         result.put("xeroTestAllowed", xeroTestAllowed);
+        result.put("emailTestAllowed", xeroTestAllowed && recurringEmail != null && recurringEmail.available()
+                && access.hasPermission("reseller-recurring-billing-email-test", role));
         if (xeroTestAllowed && !rows.isEmpty()) {
             result.put("xeroEligiblePeriods", jdbc.queryForList("""
                 SELECT l.period_index AS periodIndex, l.invoice_id AS invoiceId,
@@ -649,6 +653,37 @@ public class ResellerRecurringBillingControllerV2 {
         var selection = xeroSelection(clientId, periodIndex, actor, role, request);
         try { return recurringXero.reconcile(selection, xeroCoverage(selection, actor, role)); }
         catch (java.io.IOException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Unable to verify Xero invoice; reservation retained"); }
+    }
+
+    public record EmailTestRequest(String invoiceId, String emailApprovalHash) { }
+
+    @PostMapping("/agreement/periods/{periodIndex}/xero-email-preview")
+    public Map<String,Object> previewEmailTest(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role, @RequestBody EmailTestRequest request) {
+        var selection=emailSelection(clientId,periodIndex,actor,role,request);
+        return recurringEmail.preview(selection,emailCoverage(selection,actor,role));
+    }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-email-submit")
+    public Map<String,Object> submitEmailTest(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role, @RequestBody EmailTestRequest request) {
+        var selection=emailSelection(clientId,periodIndex,actor,role,request);
+        return recurringEmail.submit(selection,request.emailApprovalHash(),emailCoverage(selection,actor,role));
+    }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-email-status")
+    public Map<String,Object> statusEmailTest(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role, @RequestBody EmailTestRequest request) {
+        var selection=emailSelection(clientId,periodIndex,actor,role,request);
+        return recurringEmail.status(selection,emailCoverage(selection,actor,role));
+    }
+    private RecurringXeroPostingJournal.Selection emailSelection(String clientId,int periodIndex,Authentication actor,String role,EmailTestRequest request) {
+        if (request==null || !access.hasPermission("reseller-recurring-billing-email-test",role)) throw forbidden();
+        return xeroSelection(clientId,periodIndex,actor,role,new XeroPostingRequest(request.invoiceId(),null,null));
+    }
+    private java.util.function.Consumer<LocalDate> emailCoverage(RecurringXeroPostingJournal.Selection selection, Authentication actor, String role) {
+        return start -> {
+            if (!access.hasPermission("reseller-recurring-billing-email-test",role)) throw forbidden();
+            xeroCoverage(selection,actor,role).accept(start);
+        };
     }
 
     private RecurringXeroPostingJournal.Selection xeroSelection(String clientId, int periodIndex, Authentication actor, String role, XeroPostingRequest request) {

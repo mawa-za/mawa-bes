@@ -86,8 +86,59 @@ public class RecurringXeroPostingJournal {
 
     public Snapshot snapshot(Selection selection) { return connection(selection, false, c -> snapshot(c, selection, false)); }
 
+    /** Recheck the original immutable financial snapshot after confirmed Xero posting. */
+    public record Posted(Snapshot snapshot, Entry entry) { }
+
+    public Posted postedSnapshot(Selection selection) {
+        return connection(selection, false, c -> {
+            Entry before = entry(c, selection, false);
+            Posted current = postedSnapshot(c, selection, false);
+            if (!current.entry().equals(before)) throw new IllegalStateException("Confirmed invoice changed during read");
+            return current;
+        });
+    }
+
+    /** Called only by the local mail transaction using its already-bound Hibernate connection. */
+    Posted postedSnapshotInTransaction(Connection c, Selection selection) throws SQLException {
+        if (!Objects.equals(selection.tenant(),TenantContext.getCurrentTenant()) || blank(selection.tenant())
+                || !TransactionSynchronizationManager.isActualTransactionActive() || c.getAutoCommit())
+            throw new IllegalStateException("Bound tenant transaction required for mail authorisation");
+        try (var stmt=c.createStatement(); var rs=stmt.executeQuery("SELECT DATABASE()")) {
+            if (!rs.next() || !selection.tenant().equals(rs.getString(1))) throw new IllegalStateException("Incorrect tenant schema");
+        }
+        return postedSnapshot(c,selection,true);
+    }
+
+    private Posted postedSnapshot(Connection c, Selection selection, boolean lock) throws SQLException {
+        // Same lock order as reserve/confirm: invoice and period, then journal.
+        Snapshot current = snapshot(c, selection, lock, true);
+        Entry record = entry(c, selection, lock);
+        if (record == null || !"POSTED".equals(record.status()) || blank(record.externalId())
+                || !current.hash().equals(record.snapshotHash()))
+            throw new IllegalStateException("Confirmed invoice snapshot changed");
+        return new Posted(current,record);
+    }
+
     private Snapshot snapshot(Connection c, Selection s, boolean lock) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(SNAPSHOT_SQL + (lock ? " FOR UPDATE" : ""))) {
+        return snapshot(c, s, lock, false);
+    }
+
+    private Snapshot snapshot(Connection c, Selection s, boolean lock, boolean posted) throws SQLException {
+        String sql = SNAPSHOT_SQL;
+        if (posted) {
+            sql = sql.replace("AND i.xero_invoice_id IS NULL AND i.xero_invoice_no IS NULL AND i.integration_status IS NULL",
+                    """ 
+                    AND i.integration_status='POSTED' AND EXISTS (
+                        SELECT 1 FROM reseller_recurring_billing_xero_post x
+                        WHERE x.invoice_id=i.id AND x.revision_id=l.revision_id AND x.period_index=l.period_index
+                          AND x.client_tenant_id=a.client_tenant_id AND x.assignment_id=a.assignment_id
+                          AND x.status='POSTED' AND x.last_outcome='EXACT_READBACK_MATCH'
+                          AND x.xero_invoice_id=i.xero_invoice_id AND x.invoice_no=i.xero_invoice_no
+                          AND x.contact_id=pa.xero_contact_id AND x.tax_type=il.xero_tax_type_snapshot
+                          AND x.net_cents=l.net_cents AND x.tax_cents=l.tax_cents AND x.total_cents=l.total_cents)
+                    """).replace("AND il.xero_tax_type_snapshot IS NULL", "AND il.xero_tax_type_snapshot IS NOT NULL");
+        }
+        try (PreparedStatement ps = c.prepareStatement(sql + (lock ? " FOR UPDATE" : ""))) {
             bind(ps, s.client(), s.assignment(), s.period(), s.invoiceId());
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) throw new IllegalStateException("Eligible same-day issued standard-VAT invoice and matching ledger required");
