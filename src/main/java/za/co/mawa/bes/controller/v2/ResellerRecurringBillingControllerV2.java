@@ -21,7 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Tenant-local, append-only retail billing proposals. Draft generation is opt-in; issuance remains disabled. */
+/** Tenant-local retail billing. Draft and test-only local issuance are separately opt-in. */
 @RestController
 @RequestMapping("/v2/reseller-portal/clients/{clientId}/recurring-billing")
 public class ResellerRecurringBillingControllerV2 {
@@ -33,6 +33,8 @@ public class ResellerRecurringBillingControllerV2 {
     private za.co.mawa.bes.service.InvoiceService invoices;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-draft-enabled:false}")
     private boolean draftEnabled;
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-local-issue-enabled:false}")
+    private boolean localIssueEnabled;
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
@@ -324,6 +326,15 @@ public class ResellerRecurringBillingControllerV2 {
         Map<String,Object> result = rows.isEmpty() ? new LinkedHashMap<>(Map.of("status", "NOT_APPROVED"))
                 : new LinkedHashMap<>(rows.get(0));
         result.put("draftCreationAllowed", draftEnabled && access.hasPermission("reseller-recurring-billing-create-draft", role));
+        if (!rows.isEmpty()) {
+            List<Map<String,Object>> last = jdbc.queryForList("""
+                SELECT period_index AS periodIndex, invoice_id AS invoiceId, status, local_issued_at AS localIssuedAt
+                FROM reseller_recurring_billing_period WHERE revision_id = ? AND status = 'LOCAL_ISSUED'
+                ORDER BY period_index DESC LIMIT 1
+                """, rows.get(0).get("revisionId"));
+            if (!last.isEmpty()) result.put("lastLocalIssue", last.get(0));
+        }
+        result.put("localIssueAllowed", draftEnabled && localIssueEnabled && access.hasPermission("reseller-recurring-billing-issue-local", role));
         return result;
     }
 
@@ -351,6 +362,8 @@ public class ResellerRecurringBillingControllerV2 {
             ORDER BY period_index LIMIT 1
             """, revision);
         if (!existing.isEmpty()) return existing.get(0);
+        Integer unfinished = jdbc.queryForObject("SELECT COUNT(*) FROM reseller_recurring_billing_period WHERE revision_id = ? AND status <> 'LOCAL_ISSUED'", Integer.class, revision);
+        if (unfinished == null || unfinished != 0) throw new IllegalStateException("Unrecognised billing period status; reconciliation required");
         Integer index = jdbc.queryForObject("SELECT COALESCE(MAX(period_index) + 1, 0) FROM reseller_recurring_billing_period WHERE revision_id = ?", Integer.class, revision);
         Map<String,Object> preview = vatPreview(clientId, revision, actor, role,
                 new VatPreviewRequest(index, (String) agreements.get(0).get("taxTreatment")));
@@ -445,6 +458,108 @@ public class ResellerRecurringBillingControllerV2 {
             """, saved.getId(), revision, periodIndex) != 1)
             throw new IllegalStateException("Billing period link failed");
         return Map.of("status", "DRAFT_CREATED", "invoiceId", saved.getId());
+    }
+
+    public record LocalIssueRequest(String evidenceReference, String invoiceId) {}
+
+    /** Test-only local issuance. Never queues Xero, sends mail or enables payments. */
+    @PostMapping("/agreement/periods/{periodIndex}/issue-local")
+    @Transactional
+    public Map<String,Object> issueLocal(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role,
+            @RequestBody LocalIssueRequest request) {
+        String assignment = authorize(clientId, actor, role);
+        if (!draftEnabled || !localIssueEnabled || !access.hasPermission("reseller-recurring-billing-issue-local", role)) throw forbidden();
+        if (periodIndex < 0 || periodIndex > 1200 || request == null || request.invoiceId() == null || request.evidenceReference() == null
+                || request.evidenceReference().isBlank() || request.evidenceReference().trim().length() > 255)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invoice ID and issuance evidence required");
+        String issuer = UserContext.getCurrentUserId();
+        if (issuer == null || issuer.isBlank() || issuer.length() > 36) throw forbidden();
+        assertSharedTenantTransaction();
+        lockClient(clientId);
+        List<Map<String,Object>> rows = jdbc.queryForList("""
+            SELECT l.*, p.partner_id, p.description, r.product_id
+            FROM reseller_recurring_billing_period l
+            JOIN reseller_recurring_billing_agreement a ON a.revision_id = l.revision_id
+            JOIN reseller_recurring_billing_proposal p ON p.revision_id = a.revision_id
+            JOIN reseller_recurring_billing_mapping_review r ON r.revision_id = a.revision_id
+            WHERE a.client_tenant_id = ? AND a.assignment_id = ? AND l.period_index = ?
+              AND a.status = 'APPROVED_POSTING_DISABLED' FOR UPDATE
+            """, clientId, assignment, periodIndex);
+        if (rows.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "Linked draft required");
+        Map<String,Object> row = rows.get(0);
+        String invoiceId = request.invoiceId();
+        if (!invoiceId.equals(row.get("invoice_id")))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Invoice selection changed; reload agreement");
+        var invoice = entityManager.find(za.co.mawa.bes.entity.InvoiceEntity.class, invoiceId,
+                jakarta.persistence.LockModeType.PESSIMISTIC_WRITE);
+        if (invoice == null || !za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equals(invoice.getSourceType()))
+            throw new IllegalStateException("Linked recurring invoice missing or inconsistent");
+        if ("LOCAL_ISSUED".equals(row.get("status"))) {
+            if (!"ISSUED".equals(invoice.getStatus()) || row.get("local_issued_at") == null)
+                throw new IllegalStateException("Local issuance requires reconciliation");
+            return Map.of("status", "LOCAL_ISSUED", "invoiceId", invoiceId);
+        }
+        if (!"DRAFT_CREATED".equals(row.get("status")) || !"DRAFT".equals(invoice.getStatus()))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Period has no unissued draft");
+        if (invoice.getCreatedBy() == null || issuer.equalsIgnoreCase(invoice.getCreatedBy())) throw forbidden();
+        long revision = ((Number) row.get("revision_id")).longValue();
+        Integer earlier = jdbc.queryForObject("SELECT COUNT(*) FROM reseller_recurring_billing_period WHERE revision_id = ? AND period_index < ? AND status = 'LOCAL_ISSUED'", Integer.class, revision, periodIndex);
+        if (earlier == null || earlier != periodIndex)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Earlier periods require reconciliation");
+        LocalDate date = LocalDate.parse(row.get("invoice_date").toString());
+        LocalDate due = LocalDate.parse(row.get("due_date").toString());
+        // Do not silently backdate a tax invoice or alter the approved VAT snapshot.
+        if (!date.equals(LocalDate.now(ZoneId.of("Africa/Johannesburg"))))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Local issuance requires today's billing date; historical date resolution is not supported");
+        Map<String,Object> preview = vatPreview(clientId, revision, actor, role,
+                new VatPreviewRequest(periodIndex, (String) row.get("tax_treatment")));
+        long net = ((Number) row.get("net_cents")).longValue();
+        long tax = ((Number) row.get("tax_cents")).longValue();
+        long total = ((Number) row.get("total_cents")).longValue();
+        String sourceId = java.util.UUID.nameUUIDFromBytes((revision + ":" + periodIndex)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        if (!sourceId.equals(invoice.getSourceId()) || !java.util.Objects.equals(row.get("partner_id"), invoice.getPartnerId())
+                || !date.equals(invoice.getInvoiceDate()) || !due.equals(invoice.getDueDate())
+                || !date.equals(preview.get("illustrativeInvoiceDate")) || !due.equals(preview.get("illustrativeDueDate"))
+                || net != ((Number) preview.get("netCents")).longValue() || tax != ((Number) preview.get("taxCents")).longValue()
+                || total != ((Number) preview.get("totalCents")).longValue()
+                || !row.get("vat_policy_id").equals(preview.get("vatPolicyId"))
+                || new BigDecimal(row.get("vat_rate_percent").toString()).compareTo((BigDecimal) preview.get("vatRatePercent")) != 0
+                || !java.util.Objects.equals(invoice.getSubtotalCents(), net) || !java.util.Objects.equals(invoice.getTaxCents(), tax)
+                || !java.util.Objects.equals(invoice.getTotalCents(), total) || !java.util.Objects.equals(invoice.getBalanceCents(), total)
+                || !java.util.Objects.equals(invoice.getPaidCents(), 0L) || !java.util.Objects.equals(invoice.getCreditedCents(), 0L)
+                || !java.util.Objects.equals(invoice.getDiscountCents(), 0L)
+                || !"ZAR".equals(invoice.getCurrency()) || !"EXCLUSIVE".equals(invoice.getVatPricingMethodSnapshot())
+                || !java.util.Objects.equals(invoice.getVatRegisteredSnapshot(), preview.get("vatRegistered"))
+                || invoice.getXeroInvoiceId() != null || invoice.getIntegrationStatus() != null
+                || invoice.getInvoiceNo() == null || invoice.getInvoiceNo().isBlank()
+                || !invoice.getPayments().isEmpty() || invoice.getLines().size() != 1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Draft or approved calculation changed; reconciliation required");
+        var line = invoice.getLines().get(0);
+        if (!java.util.Objects.equals(row.get("product_id"), line.getProductId())
+                || !java.util.Objects.equals(row.get("description"), line.getDescription())
+                || !java.util.Objects.equals(line.getQuantity(), 1.0)
+                || !Boolean.TRUE.equals(line.getShowAmount()) || !java.util.Objects.equals(line.getDiscountCents(), 0L)
+                || !java.util.Objects.equals(line.getUnitPriceCents(), net)
+                || !java.util.Objects.equals(line.getSubtotalCents(), net)
+                || !java.util.Objects.equals(line.getTaxCents(), tax) || !java.util.Objects.equals(line.getTotalCents(), total)
+                || !java.util.Objects.equals(row.get("tax_treatment"), line.getVatTreatmentSnapshot())
+                || line.getVatRatePercentSnapshot() == null
+                || line.getVatRatePercentSnapshot().compareTo((BigDecimal) preview.get("vatRatePercent")) != 0)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Draft invoice line changed; reconciliation required");
+        invoice.setStatus("ISSUED");
+        invoice.setUpdatedBy(issuer);
+        invoice.setUpdatedAt(java.time.LocalDateTime.now());
+        entityManager.flush();
+        assertSharedTenantTransaction();
+        if (jdbc.update("""
+            UPDATE reseller_recurring_billing_period SET status = 'LOCAL_ISSUED', local_issued_by = ?,
+                local_issued_at = CURRENT_TIMESTAMP, local_issue_evidence = ?
+            WHERE revision_id = ? AND period_index = ? AND invoice_id = ? AND status = 'DRAFT_CREATED'
+            """, issuer, request.evidenceReference().trim(), revision, periodIndex, invoiceId) != 1)
+            throw new IllegalStateException("Local issuance ledger update failed");
+        return Map.of("status", "LOCAL_ISSUED", "invoiceId", invoiceId);
     }
 
     /** Fail closed if JDBC and Hibernate are not using the same tenant-local database transaction. */
