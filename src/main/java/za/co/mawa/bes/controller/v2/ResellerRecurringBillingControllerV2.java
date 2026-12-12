@@ -14,6 +14,8 @@ import za.co.mawa.bes.service.ResellerRecurringBillingTerms;
 import za.co.mawa.bes.service.TenantAdminService;
 import za.co.mawa.bes.service.UserAccessService;
 import za.co.mawa.bes.xero.XeroVatCalculation;
+import za.co.mawa.bes.xero.RecurringXeroPostingJournal;
+import za.co.mawa.bes.xero.RecurringXeroPostingService;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -31,6 +33,8 @@ public class ResellerRecurringBillingControllerV2 {
     private final JdbcTemplate jdbc;
     @org.springframework.beans.factory.annotation.Autowired
     private za.co.mawa.bes.service.InvoiceService invoices;
+    @org.springframework.beans.factory.annotation.Autowired
+    private RecurringXeroPostingService recurringXero;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-draft-enabled:false}")
     private boolean draftEnabled;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-local-issue-enabled:false}")
@@ -344,6 +348,21 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("localIssueAllowed", draftEnabled && localIssueEnabled && access.hasPermission("reseller-recurring-billing-issue-local", role));
         result.put("issuanceBusinessDate", LocalDate.now(ZoneId.of("Africa/Johannesburg")));
         result.put("historicalIssueAllowed", catchupAllowed());
+        boolean xeroTestAllowed = recurringXero != null && access.hasPermission("reseller-recurring-billing-xero-test", role)
+                && recurringXero.available();
+        result.put("xeroTestAllowed", xeroTestAllowed);
+        if (xeroTestAllowed && !rows.isEmpty()) {
+            result.put("xeroEligiblePeriods", jdbc.queryForList("""
+                SELECT l.period_index AS periodIndex, l.invoice_id AS invoiceId,
+                       l.period_start AS periodStart, l.period_end AS periodEnd, l.actual_invoice_date AS invoiceDate,
+                       COALESCE(x.status, 'NOT_RESERVED') AS xeroStatus
+                  FROM reseller_recurring_billing_period l
+                  LEFT JOIN reseller_recurring_billing_xero_post x ON x.invoice_id=l.invoice_id
+                 WHERE l.revision_id=? AND l.status='LOCAL_ISSUED' AND l.tax_treatment='STANDARD'
+                   AND l.actual_invoice_date=l.invoice_date AND l.actual_due_date=l.due_date
+                 ORDER BY l.period_index DESC LIMIT 1201
+                """, rows.get(0).get("revisionId")));
+        }
         return result;
     }
 
@@ -600,6 +619,55 @@ public class ResellerRecurringBillingControllerV2 {
         return Map.of("status", "LOCAL_ISSUED", "invoiceId", invoiceId, "actualInvoiceDate", dates.invoiceDate(), "actualDueDate", dates.dueDate());
     }
 
+    public record XeroPostingRequest(String invoiceId, String approvalHash, String evidenceReference) { }
+
+    @PostMapping("/agreement/periods/{periodIndex}/xero-preview")
+    public Map<String,Object> previewXero(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role, @RequestBody XeroPostingRequest request) {
+        var selection = xeroSelection(clientId, periodIndex, actor, role, request);
+        try { return recurringXero.preview(selection, xeroCoverage(selection, actor, role)); }
+        catch (java.io.IOException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Unable to read Xero test ledger; no submission authorised"); }
+    }
+
+    @PostMapping("/agreement/periods/{periodIndex}/xero-submit")
+    public Map<String,Object> submitXero(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role, @RequestBody XeroPostingRequest request) {
+        var selection = xeroSelection(clientId, periodIndex, actor, role, request);
+        try { return recurringXero.submit(selection, request.approvalHash(), request.evidenceReference(), xeroCoverage(selection, actor, role)); }
+        catch (java.io.IOException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Xero submission could not be verified; check status before any further action"); }
+    }
+
+    @PostMapping("/agreement/periods/{periodIndex}/xero-status")
+    public Map<String,Object> statusXero(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role, @RequestBody XeroPostingRequest request) {
+        return recurringXero.status(xeroSelection(clientId, periodIndex, actor, role, request));
+    }
+
+    @PostMapping("/agreement/periods/{periodIndex}/xero-reconcile")
+    public Map<String,Object> reconcileXero(@PathVariable String clientId, @PathVariable int periodIndex,
+            Authentication actor, @RequestHeader(value="X-Role", required=false) String role, @RequestBody XeroPostingRequest request) {
+        var selection = xeroSelection(clientId, periodIndex, actor, role, request);
+        try { return recurringXero.reconcile(selection, xeroCoverage(selection, actor, role)); }
+        catch (java.io.IOException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Unable to verify Xero invoice; reservation retained"); }
+    }
+
+    private RecurringXeroPostingJournal.Selection xeroSelection(String clientId, int periodIndex, Authentication actor, String role, XeroPostingRequest request) {
+        String assignment = authorize(clientId, actor, role);
+        if (!access.hasPermission("reseller-recurring-billing-xero-test", role)) throw forbidden();
+        if (request == null || request.invoiceId() == null || request.invoiceId().isBlank() || request.invoiceId().length() > 36
+                || periodIndex < 0 || periodIndex > 1200)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invoice ID and valid billing period required");
+        return new RecurringXeroPostingJournal.Selection(TenantContext.getCurrentTenant(), clientId, assignment, periodIndex, request.invoiceId());
+    }
+
+    private java.util.function.Consumer<LocalDate> xeroCoverage(RecurringXeroPostingJournal.Selection selection, Authentication actor, String role) {
+        return start -> {
+            if (!selection.tenant().equals(TenantContext.getCurrentTenant())
+                    || !access.hasPermission("reseller-recurring-billing-xero-test", role)
+                    || !selection.assignment().equals(authorize(selection.client(), actor, role, start))) throw forbidden();
+        };
+    }
+
     /** Fail closed if JDBC and Hibernate are not using the same tenant-local database transaction. */
     private void assertSharedTenantTransaction() {
         if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
@@ -619,6 +687,11 @@ public class ResellerRecurringBillingControllerV2 {
     }
 
     private String authorize(String clientId, Authentication actor, String role) {
+        return authorize(clientId, actor, role, null);
+    }
+
+    /** Posting additionally requires explicit current agreement/assignment dates covering the service start. */
+    private String authorize(String clientId, Authentication actor, String role, LocalDate serviceStart) {
         String tenant = TenantContext.getCurrentTenant();
         if (tenant == null || tenant.isBlank() || tenant.equals(clientId) || actor == null || !actor.isAuthenticated()
                 || UserContext.isPlatformSession() || UserContext.isBackgroundSession()
@@ -630,7 +703,9 @@ public class ResellerRecurringBillingControllerV2 {
             JsonNode profile = json.readTree(admin.getResellerProfile(tenant));
             if (!tenant.equals(profile.path("tenantId").asText()) || !"ACTIVE".equals(profile.path("status").asText())
                     || !profile.path("mayInvoiceClients").asBoolean(false)
-                    || !valid(profile, "agreementStartDate", "agreementEndDate", today)) throw forbidden();
+                    || !valid(profile, "agreementStartDate", "agreementEndDate", today)
+                    || (serviceStart != null && (profile.path("agreementStartDate").asText("").isBlank()
+                        || !valid(profile, "agreementStartDate", "agreementEndDate", serviceStart)))) throw forbidden();
             JsonNode assignments = json.readTree(admin.getResellerAssignments(tenant, actor.getName()));
             if (!assignments.isArray()) throw forbidden();
             String match = null;
@@ -638,7 +713,9 @@ public class ResellerRecurringBillingControllerV2 {
                 if (tenant.equals(a.path("resellerTenantId").asText()) && clientId.equals(a.path("clientTenantId").asText())
                         && "ACTIVE".equals(a.path("status").asText()) && "ACTIVE".equals(a.path("clientTenantStatus").asText())
                         && "RESELLER_TO_CLIENT".equals(a.path("billingResponsibility").asText())
-                        && a.path("primaryReseller").asBoolean(false) && valid(a, "validFrom", "validTo", today)) {
+                        && a.path("primaryReseller").asBoolean(false) && valid(a, "validFrom", "validTo", today)
+                        && (serviceStart == null || (!a.path("validFrom").asText("").isBlank()
+                            && valid(a, "validFrom", "validTo", serviceStart)))) {
                     String id = a.path("id").asText();
                     if (id.isBlank() || match != null) throw forbidden();
                     match = id;

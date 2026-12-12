@@ -201,7 +201,7 @@ public class XeroAccountingConfigurationService {
         }
     }
 
-    private JsonNode get(String resource, String token, String organisation) throws IOException {
+    JsonNode get(String resource, String token, String organisation) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) URI.create(API + resource).toURL().openConnection();
         try {
             connection.setRequestMethod("GET");
