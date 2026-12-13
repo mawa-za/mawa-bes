@@ -168,4 +168,38 @@ class BankTransactionServiceTest {
                 .thenReturn(new PageImpl<>(List.of(), firstPage, 0));
         assertTrue(service.lookupAvailableCredits("UNKNOWN", firstPage).isEmpty());
     }
+    @Test
+    void exactRecurringCreditUsesCurrentLockingAllocationRead() {
+        var credit = transaction(123L, 287500L);
+        credit.setReferenceText("INV-1");
+        when(transactions.findLocked(123L)).thenReturn(Optional.of(credit));
+        when(allocations.findActiveAmountsForUpdate(123L)).thenReturn(List.of());
+        var result = service.requireExactCreditForUpdate("DEP-00000123",287500L,"INV-1",
+                LocalDate.of(2026,11,1),LocalDate.of(2026,11,12));
+        assertEquals(287500L,result.availableCents());
+        assertEquals("DEP-00000123",result.depositId());
+        verify(allocations,never()).usedAmount(anyLong());
+        verify(allocations,never()).saveAndFlush(any());
+    }
+
+    @Test
+    void exactRecurringCreditRejectsConcurrentAllocationAndWrongReference() {
+        var credit = transaction(123L,287500L);
+        credit.setReferenceText("INV-1");
+        when(transactions.findLocked(123L)).thenReturn(Optional.of(credit));
+        when(allocations.findActiveAmountsForUpdate(123L)).thenReturn(List.of(1L),List.of());
+        assertThrows(IllegalStateException.class,()->service.requireExactCreditForUpdate("DEP-00000123",287500L,"INV-1",LocalDate.of(2026,11,1),LocalDate.of(2026,11,12)));
+        assertThrows(IllegalStateException.class,()->service.requireExactCreditForUpdate("DEP-00000123",287500L,"INV-2",LocalDate.of(2026,11,1),LocalDate.of(2026,11,12)));
+        verify(allocations,never()).saveAndFlush(any());
+    }
+
+    @Test
+    void ordinaryAllocationAlsoUsesCurrentLockedAmountsNotStaleSum() {
+        var credit = transaction(123L,10000L);
+        when(transactions.findLocked(123L)).thenReturn(Optional.of(credit));
+        when(allocations.findActiveAmountsForUpdate(123L)).thenReturn(List.of(9000L));
+        assertThrows(IllegalArgumentException.class,()->service.allocate("DEP-00000123",2000L,"PAYMENT_BATCH","batch","employee"));
+        verify(allocations,never()).usedAmount(anyLong());
+        verify(allocations,never()).saveAndFlush(any());
+    }
 }

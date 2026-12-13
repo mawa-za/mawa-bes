@@ -106,6 +106,32 @@ public class BankTransactionService {
                 t.getAmountCents() <= 0 ? "DEBIT" : available == 0 ? "ALLOCATED" : allocated > 0 ? "PARTIAL" : "AVAILABLE");
     }
 
+    private long currentUsedAmount(Long id) {
+        long used = 0;
+        for (Long amount : allocations.findActiveAmountsForUpdate(id)) {
+            if (amount == null || amount < 0)
+                throw new IllegalStateException("Invalid existing bank allocation");
+            used = Math.addExact(used, amount);
+        }
+        return used;
+    }
+
+    /** The returned credit remains locked until the calling payment transaction commits. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public BankDeposit requireExactCreditForUpdate(String depositId, long totalCents,
+            String invoiceNo, LocalDate invoiceDate, LocalDate today) {
+        BankTransactionEntity t = transactions.findLocked(parseId(depositId))
+                .orElseThrow(() -> new IllegalArgumentException("Deposit ID not found in bank history"));
+        long used = currentUsedAmount(t.getId());
+        long amount = t.getAmountCents();
+        if (used != 0 || !za.co.mawa.bes.xero.RecurringBillingReadinessRules.fullCreditCandidate(
+                totalCents, amount, amount - used, t.getTransactionDate(), invoiceDate, today,
+                t.getReferenceText(), invoiceNo))
+            throw new IllegalStateException("Bank credit changed or is not an exact unallocated invoice payment");
+        return new BankDeposit(formatId(t.getId()), formatTransactionId(t.getId()), t.getTransactionDate(),
+                amount, t.getReferenceText(), t.getAccountNumber(), t.getBalanceCents(), used, amount, "AVAILABLE");
+    }
+
     /** Invoked after the business object has been created inside the same DB transaction. */
     @Transactional
     public Long allocate(String depositId, long amountCents, String type, String objectId, String actor) {
@@ -115,7 +141,7 @@ public class BankTransactionService {
         if (transaction.getAmountCents() <= 0) {
             throw new IllegalArgumentException("A debit cannot be used to verify incoming payments");
         }
-        long allocated = allocations.usedAmount(transaction.getId());
+        long allocated = currentUsedAmount(transaction.getId());
         if (allocated > transaction.getAmountCents() - amountCents) {
             throw new IllegalArgumentException("Deposit ID has insufficient unallocated funds. Available: "
                     + (transaction.getAmountCents() - allocated) + " cents");

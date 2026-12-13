@@ -43,6 +43,8 @@ public class ResellerRecurringBillingControllerV2 {
     private RecurringXeroPostingJournal postingJournal;
     @org.springframework.beans.factory.annotation.Autowired
     private za.co.mawa.bes.service.v2.BankTransactionService bankTransactions;
+    @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.service.v2.RecurringPaymentCaptureService recurringPayments;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-draft-enabled:false}")
     private boolean draftEnabled;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-local-issue-enabled:false}")
@@ -366,6 +368,8 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("paymentPreviewAllowed", xeroTestAllowed && readiness != null && readiness.available()
                 && access.hasPermission("reseller-recurring-billing-payment-preview", role)
                 && access.hasPermission("bank-deposit-reconcile", role) && access.hasWorkcentreAccess("bank-transactions",role));
+        result.put("paymentCaptureAllowed", Boolean.TRUE.equals(result.get("paymentPreviewAllowed"))
+                && recurringPayments != null && recurringPayments.available(role));
         if (xeroTestAllowed && !rows.isEmpty()) {
             result.put("xeroEligiblePeriods", jdbc.queryForList("""
                 SELECT l.period_index AS periodIndex, l.invoice_id AS invoiceId,
@@ -714,15 +718,59 @@ public class ResellerRecurringBillingControllerV2 {
             @RequestHeader(value="X-Role",required=false) String role,@RequestBody ReadinessRequest request) {
         if(!access.hasPermission("bank-deposit-reconcile",role) || !access.hasWorkcentreAccess("bank-transactions",role)) throw forbidden();
         var selection=readinessSelection(clientId,periodIndex,actor,role,request,"reseller-recurring-billing-payment-preview");
-        var snapshot=postingJournal.postedSnapshot(selection).snapshot();
+        var posted=postingJournal.postedSnapshot(selection);
+        var snapshot=posted.snapshot();
         za.co.mawa.bes.service.v2.BankTransactionService.parseId(request.depositId());
         var deposit=bankTransactions.get(request.depositId());
         if(deposit.depositId()==null || deposit.date()==null) throw new ResponseStatusException(HttpStatus.CONFLICT,"Current bank credit required");
         boolean candidate=za.co.mawa.bes.xero.RecurringBillingReadinessRules.fullCreditCandidate(snapshot.total(),deposit.amountCents(),
                 deposit.availableCents(),deposit.date(),snapshot.date(),LocalDate.now(ZoneId.of("Africa/Johannesburg")),deposit.reference(),snapshot.invoiceNo());
-        return Map.of("invoiceId",selection.invoiceId(),"testOnly",true,"status","PAYMENT_PREVIEW_ONLY","depositId",deposit.depositId(),
-                "depositDate",deposit.date(),"invoiceTotalCents",snapshot.total(),"availableCents",deposit.availableCents(),
-                "exactCandidate",candidate,"allocationAllowed",false);
+        var result=new LinkedHashMap<String,Object>();
+        result.put("invoiceId",selection.invoiceId());result.put("testOnly",true);result.put("status","PAYMENT_PREVIEW_ONLY");
+        result.put("depositId",deposit.depositId());result.put("depositDate",deposit.date());result.put("bankReference",deposit.reference());
+        result.put("invoiceNumber",snapshot.invoiceNo());result.put("invoiceTotalCents",snapshot.total());result.put("availableCents",deposit.availableCents());
+        result.put("exactCandidate",candidate);result.put("allocationAllowed",false);
+        boolean captureAllowed=candidate && recurringPayments != null && recurringPayments.available(role)
+                && za.co.mawa.bes.service.v2.RecurringPaymentCaptureRules.independent(UserContext.getCurrentUserId(),snapshot.creator(),snapshot.issuer());
+        result.put("paymentCaptureAllowed",captureAllowed);
+        if(captureAllowed) result.put("paymentApprovalHash",za.co.mawa.bes.service.v2.RecurringPaymentCaptureService.approvalHash(posted,deposit));
+        return result;
+    }
+
+    public record PaymentCaptureRequest(String invoiceId,String depositId,String paymentApprovalHash,String evidenceReference,boolean confirmed) { }
+
+    private RecurringXeroPostingJournal.Selection paymentSelection(String clientId,int periodIndex,Authentication actor,String role,PaymentCaptureRequest request) {
+        if(request==null || readiness==null || !readiness.available() || recurringPayments==null || !recurringPayments.available(role)) throw forbidden();
+        return xeroSelection(clientId,periodIndex,actor,role,new XeroPostingRequest(request.invoiceId(),null,null));
+    }
+    private Map<String,Object> confirmedPaymentPosting(RecurringXeroPostingJournal.Selection selection) {
+        // This read does not require the invoice to remain unpaid, so lost-response recovery is possible.
+        var state=recurringXero.status(selection);
+        if(!"POSTED".equals(state.get("status")) || !(state.get("organisationId") instanceof String)
+                || !(state.get("xeroInvoiceId") instanceof String))
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Confirmed Xero posting required");
+        return state;
+    }
+    private java.util.function.Consumer<LocalDate> paymentCoverage(RecurringXeroPostingJournal.Selection selection,Authentication actor,String role) {
+        return start -> {
+            if(!recurringPayments.available(role)) throw forbidden();
+            xeroCoverage(selection,actor,role).accept(start);
+        };
+    }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-payment-capture")
+    public Map<String,Object> paymentCapture(@PathVariable String clientId,@PathVariable int periodIndex,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody PaymentCaptureRequest request) {
+        var selection=paymentSelection(clientId,periodIndex,actor,role,request);
+        var state=confirmedPaymentPosting(selection);
+        return recurringPayments.capture(selection,(String)state.get("organisationId"),(String)state.get("xeroInvoiceId"),role,
+                request.depositId(),request.paymentApprovalHash(),request.evidenceReference(),request.confirmed(),paymentCoverage(selection,actor,role));
+    }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-payment-status")
+    public Map<String,Object> paymentCaptureStatus(@PathVariable String clientId,@PathVariable int periodIndex,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody PaymentCaptureRequest request) {
+        var selection=paymentSelection(clientId,periodIndex,actor,role,request);
+        var state=confirmedPaymentPosting(selection);
+        return recurringPayments.status(selection,(String)state.get("organisationId"),(String)state.get("xeroInvoiceId"),role,paymentCoverage(selection,actor,role));
     }
 
     private RecurringXeroPostingJournal.Selection emailSelection(String clientId,int periodIndex,Authentication actor,String role,EmailTestRequest request) {

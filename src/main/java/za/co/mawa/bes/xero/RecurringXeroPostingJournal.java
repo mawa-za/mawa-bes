@@ -98,20 +98,35 @@ public class RecurringXeroPostingJournal {
         });
     }
 
-    /** Called only by the local mail transaction using its already-bound Hibernate connection. */
-    Posted postedSnapshotInTransaction(Connection c, Selection selection) throws SQLException {
+    /** Local mail/payment capture uses the already-bound Hibernate connection. */
+    public Posted postedSnapshotInTransaction(Connection c, Selection selection) throws SQLException {
+        assertBoundTenant(c, selection);
+        return postedSnapshot(c, selection, true);
+    }
+
+    /** Separate immutable-invoice verification after the locally journaled full payment.
+     * This does not relax the unpaid guards on invoice posting, recipient review or email. */
+    public Posted settledSnapshotInTransaction(Connection c, Selection selection) throws SQLException {
+        assertBoundTenant(c, selection);
+        return postedSnapshot(c, selection, true, true);
+    }
+
+    private void assertBoundTenant(Connection c, Selection selection) throws SQLException {
         if (!Objects.equals(selection.tenant(),TenantContext.getCurrentTenant()) || blank(selection.tenant())
                 || !TransactionSynchronizationManager.isActualTransactionActive() || c.getAutoCommit())
-            throw new IllegalStateException("Bound tenant transaction required for mail authorisation");
+            throw new IllegalStateException("Bound tenant transaction required for recurring financial operations");
         try (var stmt=c.createStatement(); var rs=stmt.executeQuery("SELECT DATABASE()")) {
             if (!rs.next() || !selection.tenant().equals(rs.getString(1))) throw new IllegalStateException("Incorrect tenant schema");
         }
-        return postedSnapshot(c,selection,true);
     }
 
     private Posted postedSnapshot(Connection c, Selection selection, boolean lock) throws SQLException {
+        return postedSnapshot(c, selection, lock, false);
+    }
+
+    private Posted postedSnapshot(Connection c, Selection selection, boolean lock, boolean settled) throws SQLException {
         // Same lock order as reserve/confirm: invoice and period, then journal.
-        Snapshot current = snapshot(c, selection, lock, true);
+        Snapshot current = snapshot(c, selection, lock, true, settled);
         Entry record = entry(c, selection, lock);
         if (record == null || !"POSTED".equals(record.status()) || blank(record.externalId())
                 || !current.hash().equals(record.snapshotHash()))
@@ -124,6 +139,11 @@ public class RecurringXeroPostingJournal {
     }
 
     private Snapshot snapshot(Connection c, Selection s, boolean lock, boolean posted) throws SQLException {
+        return snapshot(c, s, lock, posted, false);
+    }
+
+    private Snapshot snapshot(Connection c, Selection s, boolean lock, boolean posted, boolean settled) throws SQLException {
+        if (settled && !posted) throw new IllegalArgumentException("Confirmed invoice required");
         String sql = SNAPSHOT_SQL;
         if (posted) {
             sql = sql.replace("AND i.xero_invoice_id IS NULL AND i.xero_invoice_no IS NULL AND i.integration_status IS NULL",
@@ -137,6 +157,24 @@ public class RecurringXeroPostingJournal {
                           AND x.contact_id=pa.xero_contact_id AND x.tax_type=il.xero_tax_type_snapshot
                           AND x.net_cents=l.net_cents AND x.tax_cents=l.tax_cents AND x.total_cents=l.total_cents)
                     """).replace("AND il.xero_tax_type_snapshot IS NULL", "AND il.xero_tax_type_snapshot IS NOT NULL");
+        }
+        if (settled) {
+            sql = sql.replace("AND i.source_type='RESELLER_RECURRING' AND i.status='ISSUED'",
+                              "AND i.source_type='RESELLER_RECURRING' AND i.status='PAID'")
+                     .replace("AND i.balance_cents=l.total_cents AND i.paid_cents=0 AND i.credited_cents=0 AND i.discount_cents=0",
+                              "AND i.balance_cents=0 AND i.paid_cents=l.total_cents AND i.credited_cents=0 AND i.discount_cents=0")
+                     .replace("AND NOT EXISTS (SELECT 1 FROM invoice_payment ip WHERE ip.invoice_id=i.id)", """
+                         AND (SELECT COUNT(*) FROM invoice_payment ip WHERE ip.invoice_id=i.id)=1
+                         AND EXISTS (SELECT 1 FROM reseller_recurring_billing_payment_capture pc
+                             JOIN invoice_payment ip ON ip.id=pc.invoice_payment_id AND ip.invoice_id=pc.invoice_id
+                             WHERE pc.invoice_id=i.id AND pc.revision_id=l.revision_id AND pc.period_index=l.period_index
+                               AND pc.client_tenant_id=a.client_tenant_id AND pc.assignment_id=a.assignment_id
+                               AND pc.status='LOCAL_CAPTURED' AND pc.amount_cents=l.total_cents
+                               AND pc.xero_invoice_id=i.xero_invoice_id AND ip.receipt_id=pc.receipt_id
+                               AND ip.amount_cents=pc.amount_cents AND ip.status='POSTED' AND ip.payment_method='EFT'
+                               AND DATE(ip.payment_date)=pc.payment_date AND ip.xero_payment_id IS NULL
+                               AND ip.xero_sync_status='NOT_POSTED')
+                         """);
         }
         try (PreparedStatement ps = c.prepareStatement(sql + (lock ? " FOR UPDATE" : ""))) {
             bind(ps, s.client(), s.assignment(), s.period(), s.invoiceId());
