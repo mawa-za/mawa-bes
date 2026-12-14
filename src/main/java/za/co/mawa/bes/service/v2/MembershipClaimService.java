@@ -150,6 +150,11 @@ public class MembershipClaimService {
                 request.getDeceasedPartnerId()
         );
 
+        if (request.getClaimType() == MembershipClaimType.TOMBSTONE) {
+            requireTombstoneEligibleDependent(request.getMembershipId(), request.getDeceasedPartnerId(),
+                    request.getDeceasedType());
+        }
+
         // A deceased may have separate FUNERAL and TOMBSTONE entitlements.
         // Still reject a second claim against the same benefit, including drafts.
         var existingClaims = claimRepository.findByMembershipIdAndDeceasedPartnerIdAndStatusNot(
@@ -911,6 +916,22 @@ public class MembershipClaimService {
         }
     }
 
+    /** Mandatory, membership-specific approval gate for any TOMBSTONE entitlement. */
+    public void requireTombstoneEligibleDependent(String membershipId, String deceasedPartnerId,
+            MembershipClaimDeceasedType deceasedType) {
+        if (deceasedType != MembershipClaimDeceasedType.DEPENDENT) {
+            throw new IllegalArgumentException("TOMBSTONE cover is only available to a dependent marked as Tombstone eligible");
+        }
+        boolean eligible = membershipDependentRepository
+                .findFirstByMembershipIdAndDependentPartnerIdOrderByCreatedAtDesc(membershipId, deceasedPartnerId)
+                .map(d -> Boolean.TRUE.equals(d.getTombstoneEligible())
+                        && Set.of(MembershipDependentStatus.ACTIVE, MembershipDependentStatus.DECEASED).contains(d.getStatus()))
+                .orElse(false);
+        if (!eligible) {
+            throw new IllegalArgumentException("Dependent is not approved as Tombstone eligible on the selected membership");
+        }
+    }
+
     public java.util.Map<String, Object> resolveBenefit(
             String membershipId,
             MembershipClaimType claimType,
@@ -923,6 +944,11 @@ public class MembershipClaimService {
         MembershipEntity membership = membershipRepository.findById(membershipId)
                 .orElseThrow(() -> new IllegalArgumentException("Membership not found: " + membershipId));
         String deceased = StringUtils.hasText(deceasedPartnerId) ? deceasedPartnerId : membership.getMemberId();
+        if (claimType == MembershipClaimType.TOMBSTONE) {
+            requireTombstoneEligibleDependent(membershipId, deceased,
+                    deceased.equals(membership.getMemberId()) ? MembershipClaimDeceasedType.MAIN_MEMBER
+                            : MembershipClaimDeceasedType.DEPENDENT);
+        }
         String planId = membershipChangeService.resolveCoveragePlanId(
                 membershipId, eventDate == null ? LocalDate.now() : eventDate, userId);
         Long amount = resolvePlanBenefitAmount(membership, membershipId, deceased, planId, claimType);

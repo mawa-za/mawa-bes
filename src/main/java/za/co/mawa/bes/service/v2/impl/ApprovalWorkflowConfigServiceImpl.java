@@ -223,7 +223,8 @@ public class ApprovalWorkflowConfigServiceImpl implements ApprovalWorkflowConfig
         }
 
         if ((request.getApprovalType() == ApprovalType.MEMBERSHIP_DEPENDENT_DECEASED
-                || request.getApprovalType() == ApprovalType.MEMBERSHIP_DEPENDENT_CLAIM_ELIGIBILITY)
+                || request.getApprovalType() == ApprovalType.MEMBERSHIP_DEPENDENT_CLAIM_ELIGIBILITY
+                || request.getApprovalType() == ApprovalType.MEMBERSHIP_DEPENDENT_TOMBSTONE_ELIGIBILITY)
                 && Boolean.TRUE.equals(request.getAutoApprove())) {
             throw new IllegalArgumentException("Automatic approval is prohibited for dependent death and claim-eligibility overrides");
         }

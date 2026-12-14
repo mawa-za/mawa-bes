@@ -24,6 +24,21 @@ class MembershipDedicatedApprovalHandlersTest {
     }
 
     @Test
+    void tombstoneEligibilityHandlerDelegatesAllFinalDecisions() {
+        MembershipChangeService service = mock(MembershipChangeService.class);
+        var handler = new MembershipDependentTombstoneEligibilityApprovalHandler(service);
+        var request = new ApprovalRequestEntity();
+        request.setReferenceId("change-tombstone");
+        assertEquals(ApprovalType.MEMBERSHIP_DEPENDENT_TOMBSTONE_ELIGIBILITY, handler.supports());
+        handler.onApproved(request, "manager");
+        handler.onRejected(request, "manager");
+        handler.onCancelled(request, "manager");
+        verify(service).approved("change-tombstone", "manager");
+        verify(service).rejected("change-tombstone", "manager", false);
+        verify(service).rejected("change-tombstone", "manager", true);
+    }
+
+    @Test
     void eligibilityHandlerDelegatesAllFinalDecisions() {
         MembershipChangeService service = mock(MembershipChangeService.class);
         var handler = new MembershipDependentClaimEligibilityApprovalHandler(service);

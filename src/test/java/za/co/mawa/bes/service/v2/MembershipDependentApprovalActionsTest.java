@@ -110,6 +110,29 @@ class MembershipDependentApprovalActionsTest {
     }
 
     @Test
+    void approvedTombstoneEligibilityUpdatesOnlyTheDependent() {
+        var dependent = activeDependent(LocalDate.of(2025, 1, 1));
+        assertFalse(dependent.getTombstoneEligible());
+        when(dependents.findByIdAndMembershipId("d1", "m1")).thenReturn(Optional.of(dependent));
+        when(dependents.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(changes.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        var request = request(MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE, null);
+
+        ReflectionTestUtils.invokeMethod(service, "applyDependentChange", request, "approver");
+
+        assertTrue(dependent.getTombstoneEligible());
+        assertEquals(MembershipChangeStatus.APPLIED, request.getStatus());
+        verifyNoInteractions(memberships);
+        verifyNoInteractions(claims);
+    }
+
+    @Test
+    void tombstoneEligibilityGoesOnlyToDedicatedManualApprovalWorkflow() throws Exception {
+        assertDedicatedApprovalRoute(MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE,
+                ApprovalType.MEMBERSHIP_DEPENDENT_TOMBSTONE_ELIGIBILITY);
+    }
+
+    @Test
     void historicDeathGoesOnlyToDedicatedManualApprovalWorkflow() throws Exception {
         assertDedicatedApprovalRoute(MembershipChangeType.MARK_DEPENDENT_DECEASED,
                 ApprovalType.MEMBERSHIP_DEPENDENT_DECEASED);
@@ -146,6 +169,8 @@ class MembershipDependentApprovalActionsTest {
         if (changeType == MembershipChangeType.MARK_DEPENDENT_DECEASED) {
             assertEquals("DECEASED", payload.path("proposedValues").path("status").asText());
             assertEquals("2026-10-20", payload.path("proposedValues").path("deceasedDate").asText());
+        } else if (changeType == MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE) {
+            assertTrue(payload.path("proposedValues").path("tombstoneEligible").asBoolean());
         } else {
             assertEquals("2026-10-20", payload.path("proposedValues").path("benefitEffectiveDate").asText());
         }

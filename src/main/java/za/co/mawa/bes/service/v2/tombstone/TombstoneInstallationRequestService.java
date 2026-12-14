@@ -189,6 +189,9 @@ public class TombstoneInstallationRequestService {
         if (message.contains("claim type") && message.contains("not enabled")) {
             return "The membership source uses direct-claim configuration when resolving a benefit; update the backend benefit validation";
         }
+        if (message.contains("tombstone eligible")) {
+            return "The dependent must first be marked Tombstone eligible and receive manual approval in the membership-owning tenant";
+        }
         if (message.contains("no payout rule configured")) {
             return "Configure an active TOMBSTONE payout rule for the deceased's membership plan and dependent type in the membership-owning tenant";
         }
@@ -246,6 +249,8 @@ public class TombstoneInstallationRequestService {
     public MembershipClaimResponse createOrReuseClaim(String requestId, String membershipId,
             String deceasedPartnerId, TombstoneInstallationDtos.SelectedCover selection,
             Map<String, Object> request, String actor) {
+        claims.requireTombstoneEligibleDependent(membershipId, deceasedPartnerId,
+                MembershipClaimDeceasedType.valueOf(required(selection.getDeceasedType(), "deceasedType").toUpperCase(Locale.ROOT)));
         var previous = claimRepository.findByTombstoneInstallationRequestIdAndMembershipId(requestId, membershipId);
         if (previous.isPresent()) {
             if (previous.get().getStatus() == MembershipClaimStatus.CANCELLED) {
@@ -340,6 +345,7 @@ public class TombstoneInstallationRequestService {
             if (claim.getClaimFormDownloadCount() == null || claim.getClaimFormDownloadCount() < 1) {
                 throw new IllegalStateException("Download the Tombstone Claim form before approval submission");
             }
+            claims.requireTombstoneEligibleDependent(claim.getMembershipId(), claim.getDeceasedPartnerId(), claim.getDeceasedType());
             if (claim.getStatus() != MembershipClaimStatus.DRAFT) throw new IllegalStateException("Only draft claims may be submitted");
             ApprovalSubmitRequest submission = new ApprovalSubmitRequest();
             submission.setApprovalType(ApprovalType.CLAIM_TOMBSTONE);
@@ -563,6 +569,27 @@ public class TombstoneInstallationRequestService {
             throw new IllegalArgumentException("Select exactly one Tombstone package per deceased");
         }
         requireCoverLimit(request.getSelectedCovers() == null ? 0 : request.getSelectedCovers().size());
+        // A request may be saved before generating claims. Still fail closed at the
+        // first moment membership funding is selected, including external tenants.
+        if (request.getSelectedCovers() != null) {
+            String providerTenant = currentTenant();
+            Set<String> selectedMemberships = new HashSet<>();
+            for (TombstoneInstallationDtos.SelectedCover cover : request.getSelectedCovers()) {
+                String owner = StringUtils.hasText(cover.getTenantId()) ? cover.getTenantId().trim() : providerTenant;
+                String membership = required(cover.getMembershipId(), "cover.membershipId");
+                String deceased = required(cover.getDeceasedPartnerId(), "cover.deceasedPartnerId");
+                if (!selectedMemberships.add(owner + ":" + membership)) {
+                    throw new IllegalArgumentException("The same membership can only fund a Tombstone request once");
+                }
+                if (!owner.equals(providerTenant)) funeral.requireTrustedTombstoneClaimTenant(owner);
+                inOwner(owner, null, () -> {
+                    claims.requireTombstoneEligibleDependent(membership, deceased,
+                            MembershipClaimDeceasedType.valueOf(
+                                    required(cover.getDeceasedType(), "cover.deceasedType").toUpperCase(Locale.ROOT)));
+                    return null;
+                });
+            }
+        }
         if (request.getDiscountCents() != null && request.getDiscountCents() < 0) throw new IllegalArgumentException("Discount cannot be negative");
         for (TombstoneDtos.ItemRequest item : request.getItems()) {
             required(item.getDescription(), "item.description");

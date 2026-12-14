@@ -36,6 +36,7 @@ public class MembershipDependentMapper {
                 .identityNumber(identity == null || identity.getPartnerIdentityPK() == null ? null : identity.getPartnerIdentityPK().getValue())
                 .dependentType(entity.getDependentType())
                 .active(entity.getActive())
+                .tombstoneEligible(Boolean.TRUE.equals(entity.getTombstoneEligible()))
                 .status(entity.getStatus())
                 .effectiveFrom(entity.getEffectiveFrom())
                 .effectiveTo(entity.getEffectiveTo())
