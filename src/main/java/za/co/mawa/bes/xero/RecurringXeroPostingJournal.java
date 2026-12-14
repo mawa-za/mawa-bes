@@ -172,8 +172,13 @@ public class RecurringXeroPostingJournal {
                                AND pc.status='LOCAL_CAPTURED' AND pc.amount_cents=l.total_cents
                                AND pc.xero_invoice_id=i.xero_invoice_id AND ip.receipt_id=pc.receipt_id
                                AND ip.amount_cents=pc.amount_cents AND ip.status='POSTED' AND ip.payment_method='EFT'
-                               AND DATE(ip.payment_date)=pc.payment_date AND ip.xero_payment_id IS NULL
-                               AND ip.xero_sync_status='NOT_POSTED')
+                               AND DATE(ip.payment_date)=pc.payment_date AND (
+                                   (ip.xero_payment_id IS NULL AND ip.xero_sync_status='NOT_POSTED') OR
+                                   (ip.xero_payment_id IS NOT NULL AND ip.xero_sync_status='POSTED' AND EXISTS (
+                                     SELECT 1 FROM reseller_recurring_billing_xero_payment xp
+                                     WHERE xp.invoice_id=i.id AND xp.invoice_payment_id=ip.id AND xp.status='POSTED'
+                                       AND xp.xero_payment_id=ip.xero_payment_id AND xp.organisation_id=pc.xero_organisation_id
+                                       AND xp.xero_invoice_id=pc.xero_invoice_id))))
                          """);
         }
         try (PreparedStatement ps = c.prepareStatement(sql + (lock ? " FOR UPDATE" : ""))) {

@@ -161,7 +161,8 @@ public class RecurringPaymentCaptureService {
         result.put("amountCents",row.amount()); result.put("balanceCents",0L); result.put("paymentBatchId",row.batch());
         result.put("receiptId",row.receipt()); result.put("invoicePaymentId",row.payment()); result.put("cashupId",row.cashup());
         result.put("initialCashupApprovalId",row.initialCashupApproval());
-        result.put("xeroPaymentStatus","NOT_POSTED"); result.put("allocationAllowed",false);
+        String externalStatus=jdbc.queryForObject("SELECT xero_sync_status FROM invoice_payment WHERE id=?",String.class,row.payment());
+        result.put("xeroPaymentStatus",externalStatus); result.put("allocationAllowed",false);
         return result;
     }
 

@@ -512,7 +512,7 @@ public class XeroInvoicePushService {
             connection.setDoOutput(true);
             byte[] recurringInput = null;
             // Avoid buffered HttpURLConnection POST replay for the dedicated recurring path.
-            if (operationIdentity != null && operationIdentity.startsWith("recurring-invoice-create:")) {
+            if (operationIdentity != null && (operationIdentity.startsWith("recurring-invoice-create:") || operationIdentity.startsWith("recurring-payment-create:"))) {
                 recurringInput = objectMapper.writeValueAsBytes(payload);
                 connection.setFixedLengthStreamingMode(recurringInput.length);
             }

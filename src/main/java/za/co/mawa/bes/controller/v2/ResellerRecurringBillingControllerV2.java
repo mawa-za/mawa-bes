@@ -45,6 +45,8 @@ public class ResellerRecurringBillingControllerV2 {
     private za.co.mawa.bes.service.v2.BankTransactionService bankTransactions;
     @org.springframework.beans.factory.annotation.Autowired
     private za.co.mawa.bes.service.v2.RecurringPaymentCaptureService recurringPayments;
+    @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.xero.RecurringXeroPaymentService recurringXeroPayments;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-draft-enabled:false}")
     private boolean draftEnabled;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-local-issue-enabled:false}")
@@ -370,6 +372,7 @@ public class ResellerRecurringBillingControllerV2 {
                 && access.hasPermission("bank-deposit-reconcile", role) && access.hasWorkcentreAccess("bank-transactions",role));
         result.put("paymentCaptureAllowed", Boolean.TRUE.equals(result.get("paymentPreviewAllowed"))
                 && recurringPayments != null && recurringPayments.available(role));
+        result.put("xeroPaymentTestAllowed", Boolean.TRUE.equals(result.get("paymentCaptureAllowed")) && recurringXeroPayments.available(role));
         if (xeroTestAllowed && !rows.isEmpty()) {
             result.put("xeroEligiblePeriods", jdbc.queryForList("""
                 SELECT l.period_index AS periodIndex, l.invoice_id AS invoiceId,
@@ -771,6 +774,17 @@ public class ResellerRecurringBillingControllerV2 {
         var selection=paymentSelection(clientId,periodIndex,actor,role,request);
         var state=confirmedPaymentPosting(selection);
         return recurringPayments.status(selection,(String)state.get("organisationId"),(String)state.get("xeroInvoiceId"),role,paymentCoverage(selection,actor,role));
+    }
+
+    public record XeroPaymentReleaseRequest(String invoiceId,String approvalHash,String evidenceReference) { }
+    @PostMapping("/agreement/periods/{periodIndex}/xero-payment-release-{action}")
+    public Map<String,Object> releasePayment(@PathVariable String clientId,@PathVariable int periodIndex,@PathVariable String action,
+            Authentication actor,@RequestHeader(value="X-Role",required=false) String role,@RequestBody XeroPaymentReleaseRequest request) {
+        if(request==null || !java.util.Set.of("preview","submit","status","reconcile").contains(action) || !recurringXeroPayments.available(role)) throw forbidden();
+        var selection=paymentSelection(clientId,periodIndex,actor,role,new PaymentCaptureRequest(request.invoiceId(),null,null,null,false));
+        var state=confirmedPaymentPosting(selection);
+        try {return recurringXeroPayments.execute(selection,(String)state.get("organisationId"),(String)state.get("xeroInvoiceId"),role,action,request.approvalHash(),request.evidenceReference(),paymentCoverage(selection,actor,role));}
+        catch(java.io.IOException ex){throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Unable to verify Xero payment; check status before any further action");}
     }
 
     private RecurringXeroPostingJournal.Selection emailSelection(String clientId,int periodIndex,Authentication actor,String role,EmailTestRequest request) {
