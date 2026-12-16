@@ -12,5 +12,6 @@ import java.util.Optional;
 @Repository
 public interface InvoicePaymentRepository extends JpaRepository<InvoicePaymentEntity, String> {
     List<InvoicePaymentEntity> findByInvoiceId(String invoiceId);
+    List<InvoicePaymentEntity> findByReceiptId(String receiptId);
     Optional<InvoicePaymentEntity> findFirstByReceiptIdAndInvoiceId(String receiptId, String invoiceId);
 }

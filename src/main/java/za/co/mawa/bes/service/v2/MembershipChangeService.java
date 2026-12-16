@@ -489,6 +489,32 @@ public class MembershipChangeService {
         return submitRequiredDependentApproval(change, membership, actionBy);
     }
 
+    /** Request a separate manual approval; eligibility remains false until the approval is final. */
+    @Transactional
+    public MembershipChangeResponse requestDependentTombstoneEligibility(
+            String membershipId, String dependentId,
+            MembershipDependentTombstoneEligibilityRequest request, String actor) {
+        MembershipEntity membership = getMembershipForUpdate(membershipId);
+        membershipActionGuardService.requireActionable(membership);
+        MembershipDependentEntity dependent = getVisibleDependent(membershipId, dependentId);
+        if (!Set.of(MembershipDependentStatus.ACTIVE, MembershipDependentStatus.DECEASED)
+                .contains(dependent.getStatus())) {
+            throw new IllegalArgumentException("Only active or deceased dependents may be made Tombstone eligible");
+        }
+        if (Boolean.TRUE.equals(dependent.getTombstoneEligible())) {
+            throw new IllegalArgumentException("Dependent is already eligible for Tombstone claims");
+        }
+        requireNoConflictingDependentChange(membershipId, dependentId, null);
+        String actionBy = actor(actor);
+        MembershipChangeRequestEntity change = dependentActionRequest(
+                membership, dependent, MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE,
+                requireReason(request == null ? null : request.getReason()), actionBy);
+        change = changeRequestRepository.save(change);
+        audit(change, "REQUESTED", dependentOldValue(change),
+                Map.of("tombstoneEligible", true), change.getReason(), actionBy);
+        return submitRequiredDependentApproval(change, membership, actionBy);
+    }
+
     private MembershipChangeRequestEntity dependentActionRequest(
             MembershipEntity membership, MembershipDependentEntity dependent,
             MembershipChangeType type, String reason, String actor) {
@@ -512,6 +538,7 @@ public class MembershipChangeService {
         ApprovalType approvalType = switch (change.getChangeType()) {
             case MARK_DEPENDENT_DECEASED -> ApprovalType.MEMBERSHIP_DEPENDENT_DECEASED;
             case OVERRIDE_DEPENDENT_WAITING_PERIOD -> ApprovalType.MEMBERSHIP_DEPENDENT_CLAIM_ELIGIBILITY;
+            case MARK_DEPENDENT_TOMBSTONE_ELIGIBLE -> ApprovalType.MEMBERSHIP_DEPENDENT_TOMBSTONE_ELIGIBILITY;
             default -> throw new IllegalArgumentException("Not a dedicated dependent approval action: " + change.getChangeType());
         };
         ApprovalRequestResponse approval = submit(change, membership, approvalType, actor);
@@ -562,7 +589,8 @@ public class MembershipChangeService {
                         : change.getWaitingPeriodMonths();
                 change.setEffectiveDate(LocalDate.now().plusMonths(months));
             } else if (change.getChangeType() != MembershipChangeType.MARK_DEPENDENT_DECEASED
-                    && change.getChangeType() != MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD) {
+                    && change.getChangeType() != MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD
+                    && change.getChangeType() != MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE) {
                 change.setEffectiveDate(LocalDate.now());
             }
             changeRequestRepository.save(change);
@@ -972,6 +1000,19 @@ public class MembershipChangeService {
                 affected.setUpdatedBy(actor);
                 membershipDependentRepository.save(affected);
             }
+            case MARK_DEPENDENT_TOMBSTONE_ELIGIBLE -> {
+                affected = getVisibleDependent(change.getMembershipId(), change.getOldDependentId());
+                if (!Set.of(MembershipDependentStatus.ACTIVE, MembershipDependentStatus.DECEASED)
+                        .contains(affected.getStatus())
+                        || !java.util.Objects.equals(affected.getDependentPartnerId(), change.getOldDependentPartnerId())
+                        || Boolean.TRUE.equals(affected.getTombstoneEligible())) {
+                    throw new IllegalStateException("Dependent relationship or Tombstone eligibility changed; review the request");
+                }
+                affected.setTombstoneEligible(true);
+                affected.setSourceChangeRequestId(change.getId());
+                affected.setUpdatedBy(actor);
+                membershipDependentRepository.save(affected);
+            }
             case OVERRIDE_DEPENDENT_WAITING_PERIOD -> {
                 affected = getVisibleDependent(change.getMembershipId(), change.getOldDependentId());
                 if (affected.getStatus() != MembershipDependentStatus.ACTIVE
@@ -1057,6 +1098,8 @@ public class MembershipChangeService {
         dependent.setEffectiveFrom(effectiveDate);
         dependent.setEffectiveTo(null);
         dependent.setDeceasedDate(null);
+        // A removed dependent re-added on a new coverage period must be approved again.
+        dependent.setTombstoneEligible(false);
         dependent.setStatusReason(null);
         dependent.setSourceChangeRequestId(change.getId());
         dependent.setReplacedByDependentId(null);
@@ -1070,7 +1113,8 @@ public class MembershipChangeService {
                 || type == MembershipChangeType.REMOVE_DEPENDENT
                 || type == MembershipChangeType.REPLACE_DEPENDENT
                 || type == MembershipChangeType.MARK_DEPENDENT_DECEASED
-                || type == MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD;
+                || type == MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD
+                || type == MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE;
     }
 
     private Object dependentOldValue(MembershipChangeRequestEntity change) {
@@ -1087,6 +1131,9 @@ public class MembershipChangeService {
     private Object dependentNewValue(MembershipChangeRequestEntity change) {
         if (change.getChangeType() == MembershipChangeType.MARK_DEPENDENT_DECEASED) {
             return Map.of("status", "DECEASED", "deceasedDate", change.getEffectiveDate().toString());
+        }
+        if (change.getChangeType() == MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE) {
+            return Map.of("tombstoneEligible", true);
         }
         if (change.getChangeType() == MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD) {
             return Map.of("benefitEffectiveDate", change.getEffectiveDate().toString());
@@ -1226,6 +1273,9 @@ public class MembershipChangeService {
             case MEMBERSHIP_DEPENDENT_DECEASED -> "Mark historic dependent deceased - "
                     + membership.getMembershipNo() + " - "
                     + firstNonBlank(partnerName(change.getOldDependentPartnerId()), membershipHolder);
+            case MEMBERSHIP_DEPENDENT_TOMBSTONE_ELIGIBILITY -> "Request dependent Tombstone eligibility - "
+                    + membership.getMembershipNo() + " - "
+                    + firstNonBlank(partnerName(change.getOldDependentPartnerId()), membershipHolder);
             case MEMBERSHIP_DEPENDENT_CLAIM_ELIGIBILITY -> "Request dependent claim eligibility - "
                     + membership.getMembershipNo() + " - "
                     + firstNonBlank(partnerName(change.getOldDependentPartnerId()), membershipHolder);
@@ -1243,7 +1293,8 @@ public class MembershipChangeService {
         request.setRequesterId(actor);
         request.setPayloadJson(toJson(buildApprovalPayload(change, membership, approvalType)));
         if (change.getChangeType() == MembershipChangeType.MARK_DEPENDENT_DECEASED
-                || change.getChangeType() == MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD) {
+                || change.getChangeType() == MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD
+                || change.getChangeType() == MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE) {
             return approvalServiceProvider.getObject().submitForMandatoryApproval(request);
         }
         return approvalServiceProvider.getObject().submitForApproval(request);
@@ -1265,6 +1316,10 @@ public class MembershipChangeService {
         if (approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_DECEASED) {
             return "Verify the identity, historical date of death and supporting reason. Approval records the death on this membership only; it does not create a claim. Reason: "
                     + change.getReason();
+        }
+        if (approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_TOMBSTONE_ELIGIBILITY) {
+            return "Verify the dependent and Tombstone entitlement before marking the dependent eligible. "
+                    + "This does not waive waiting periods or approve a Tombstone claim. Reason: " + change.getReason();
         }
         if (approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_CLAIM_ELIGIBILITY) {
             return "Verify the dependent and explicitly requested benefit-effective date, including any backdating. This waives only the dependent waiting period and requires manual approval. Reason: "
@@ -1346,7 +1401,8 @@ public class MembershipChangeService {
             impact.put("effectiveDate", "On final approval");
         } else if (approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_CHANGE
                 || approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_DECEASED
-                || approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_CLAIM_ELIGIBILITY) {
+                || approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_CLAIM_ELIGIBILITY
+                || approvalType == ApprovalType.MEMBERSHIP_DEPENDENT_TOMBSTONE_ELIGIBILITY) {
             current.put("dependentId", change.getOldDependentId());
             current.put("dependentPartnerId", change.getOldDependentPartnerId());
             current.put("dependentName", partnerName(change.getOldDependentPartnerId()));
@@ -1360,6 +1416,10 @@ public class MembershipChangeService {
                 proposed.put("status", "DECEASED");
                 proposed.put("deceasedDate", change.getEffectiveDate());
                 impact.put("claimEligibility", "Historical death recorded; this action does not create or authorise a claim");
+            } else if (change.getChangeType() == MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE) {
+                current.put("tombstoneEligible", false);
+                proposed.put("tombstoneEligible", true);
+                impact.put("tombstoneEligibility", "Allows a TOMBSTONE claim after final approval, subject to all other claim rules");
             } else if (change.getChangeType() == MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD) {
                 current.put("benefitEffectiveDate", change.getOldDependentEffectiveFrom());
                 proposed.put("benefitEffectiveDate", change.getEffectiveDate());
@@ -1492,7 +1552,8 @@ public class MembershipChangeService {
                 MembershipChangeType.REMOVE_DEPENDENT,
                 MembershipChangeType.REPLACE_DEPENDENT,
                 MembershipChangeType.MARK_DEPENDENT_DECEASED,
-                MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD
+                MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD,
+                MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE
         );
 
         if (newDependentPartnerId != null
@@ -1506,7 +1567,8 @@ public class MembershipChangeService {
                         membershipId, oldDependentId,
                         List.of(MembershipChangeType.REMOVE_DEPENDENT, MembershipChangeType.REPLACE_DEPENDENT,
                                 MembershipChangeType.MARK_DEPENDENT_DECEASED,
-                                MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD),
+                                MembershipChangeType.OVERRIDE_DEPENDENT_WAITING_PERIOD,
+                                MembershipChangeType.MARK_DEPENDENT_TOMBSTONE_ELIGIBLE),
                         openStatuses)) {
             throw new IllegalStateException("The selected dependent already has a pending change requiring approval");
         }

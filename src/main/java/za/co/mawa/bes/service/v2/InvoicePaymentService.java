@@ -45,6 +45,18 @@ public class InvoicePaymentService {
 
     @Transactional
     public PaymentBatchResponseDto capturePayment(String invoiceId, CaptureInvoicePaymentDto request) {
+        return capturePaymentInternal(invoiceId, request, false);
+    }
+
+    /** Only the recurring-payment orchestrator may call this after its locked validation. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    PaymentBatchResponseDto captureRecurringEft(String invoiceId, CaptureInvoicePaymentDto request) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+            throw new IllegalStateException("Recurring payment requires an active transaction");
+        return capturePaymentInternal(invoiceId, request, true);
+    }
+
+    private PaymentBatchResponseDto capturePaymentInternal(String invoiceId, CaptureInvoicePaymentDto request, boolean recurring) {
         if (invoiceId == null || invoiceId.isBlank()) {
             throw new IllegalArgumentException("invoiceId is required");
         }
@@ -57,6 +69,17 @@ public class InvoicePaymentService {
 
         InvoiceEntity invoice = invoiceRepository.findByIdForUpdate(invoiceId.trim())
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
+        boolean recurringSource = za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType());
+        if (recurring != recurringSource)
+            throw new IllegalStateException(recurring ? "Recurring invoice required" : "Recurring invoice payment capture requires the dedicated action");
+        if (recurring && (!"ISSUED".equals(invoice.getStatus()) || !"POSTED".equals(invoice.getIntegrationStatus())
+                || value(invoice.getPaidCents()) != 0L || value(invoice.getCreditedCents()) != 0L
+                || value(invoice.getBalanceCents()) != value(invoice.getTotalCents())
+                || request.getAmountCents().longValue() != value(invoice.getTotalCents())
+                || !"EFT".equals(request.getPaymentMethod()) || blank(request.getBankDepositId())
+                || request.getPaymentDate() == null || blank(request.getCreatedBy())
+                || !request.getCreatedBy().equals(za.co.mawa.bes.configuration.context.UserContext.getCurrentUserId())))
+            throw new IllegalStateException("Only the full, verified, unpaid recurring EFT invoice can be captured");
         String currentStatus = normalize(invoice.getStatus());
         if (!("ISSUED".equals(currentStatus)
                 || "PARTIALLY_PAID".equals(currentStatus)
@@ -138,6 +161,7 @@ public class InvoicePaymentService {
                 .createdAt(LocalDateTime.now())
                 .createdBy(actor)
                 .build();
+        if (recurring) payment.setXeroSyncStatus("NOT_POSTED");
         invoicePaymentRepository.save(payment);
 
         var allocation = receiptService.createAllocation(
@@ -160,7 +184,8 @@ public class InvoicePaymentService {
         invoice.setUpdatedAt(LocalDateTime.now());
         invoice.setUpdatedBy(actor);
         invoiceRepository.save(invoice);
-        xeroInvoiceQueueService.queueInvoiceIfEnabled(invoice);
+        // The invoice's confirmed external ID is retained; the payment is local only.
+        if (!recurring) xeroInvoiceQueueService.queueInvoiceIfEnabled(invoice);
 
         onlineCashupService.addReceipts(batch, List.of(receipt.getId()), actor, deviceId);
         ReceiptResponseDto receiptDto = receiptMapper.toDto(receipt, List.of(allocation));

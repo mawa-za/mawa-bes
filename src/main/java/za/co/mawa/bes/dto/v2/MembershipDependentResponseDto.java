@@ -27,6 +27,7 @@ public class MembershipDependentResponseDto {
     private DependentType dependentType;
     private Boolean active;
     private MembershipDependentStatus status;
+    private Boolean tombstoneEligible;
     private LocalDate effectiveFrom;
     private LocalDate effectiveTo;
     private LocalDate deceasedDate;

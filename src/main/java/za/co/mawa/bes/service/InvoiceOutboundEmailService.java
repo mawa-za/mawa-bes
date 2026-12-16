@@ -58,6 +58,8 @@ public class InvoiceOutboundEmailService {
         String destination = SharedOutgoingEmailService.validatedSingleAddress(recipient);
         InvoiceEntity invoice = invoices.getInvoice(invoiceId)
                 .orElseThrow(() -> new NoSuchElementException("Invoice not found"));
+        if (InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoice distribution is disabled");
         String status = invoice.getStatus() == null ? "" : invoice.getStatus().trim().toUpperCase(Locale.ROOT);
         if (status.isEmpty() || List.of("DRAFT", "CANCELLED", "VOIDED").contains(status)) {
             throw new IllegalArgumentException("Only issued invoices can be emailed");

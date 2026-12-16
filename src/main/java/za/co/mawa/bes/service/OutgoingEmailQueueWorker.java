@@ -25,6 +25,15 @@ public class OutgoingEmailQueueWorker {
     private final SharedOutgoingEmailService transport;
     private final boolean enabled;
     private final int maxAttempts;
+    @Value("${mawa.recurring-billing.retail-email-test-enabled:false}") private boolean recurringEmailEnabled;
+    @Value("${mawa.outgoing.invoice.enabled:false}") private boolean recurringInvoiceMailEnabled;
+    @Value("${spring.profiles.active:}") private String profile;
+    @Value("${mawa.recurring-billing.retail-email-test-tenant:}") private String recurringTestTenant;
+    @Value("${mawa.recurring-billing.retail-email-test-recipient:}") private String recurringTestRecipient;
+    @Value("${mawa.recurring-billing.retail-xero-test-enabled:false}") private boolean recurringXeroEnabled;
+    @Value("${mawa.recurring-billing.retail-xero-test-pairs:}") private String recurringXeroPairs;
+    @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.xero.RecurringInvoiceEmailOutbox recurringEmailOutbox;
     // Instance-local circuit breaker. A cross-Cloud-Run-instance global throttle is a separate feature.
     private final AtomicLong graphPausedUntilMillis = new AtomicLong(0L);
 
@@ -78,20 +87,48 @@ public class OutgoingEmailQueueWorker {
     }
 
     private void deliver(TenantOutgoingEmailOutboxStore.Lease item) {
+        boolean recurringTest = "recurring-invoice-test".equals(item.source());
         try {
+            if (recurringTest) {
+                // A stale lease may follow an accepted-but-unacknowledged provider call. Never replay test mail.
+                if (item.attempt()!=1 || !za.co.mawa.bes.xero.RecurringInvoiceEmailRules.allowed(
+                        recurringEmailEnabled,enabled,recurringInvoiceMailEnabled,profile,recurringTestTenant,TenantContext.getCurrentTenant())) {
+                    store.failed(item,true,maxAttempts,"RecurringTestMailBlockedOrUncertain");
+                    return;
+                }
+                var mime = new jakarta.mail.internet.MimeMessage(jakarta.mail.Session.getInstance(new java.util.Properties()),
+                        new java.io.ByteArrayInputStream(item.mime()));
+                var recipients = mime.getAllRecipients();
+                var to = mime.getRecipients(jakarta.mail.Message.RecipientType.TO);
+                String destination = SharedOutgoingEmailService.validatedSingleAddress(recurringTestRecipient);
+                String mimeRecipient=to!=null&&to.length==1&&to[0] instanceof jakarta.mail.internet.InternetAddress address
+                        ? address.getAddress():null;
+                if (!za.co.mawa.bes.xero.RecurringInvoiceEmailRules.dispatchAllowed(item.attempt(),recurringEmailEnabled,enabled,
+                        recurringInvoiceMailEnabled,profile,recurringTestTenant,TenantContext.getCurrentTenant(),destination,mimeRecipient,
+                        recipients==null?0:recipients.length,to==null?0:to.length,mime.getSubject()) || recurringEmailOutbox==null) {
+                    store.failed(item,true,maxAttempts,"RecurringTestMailRecipientMismatch");
+                    return;
+                }
+                String organisation=recurringEmailOutbox.dispatchOrganisation(item.id(),item.token(),destination);
+                if (!za.co.mawa.bes.xero.RecurringXeroPostingRules.allowed(recurringXeroEnabled,profile,recurringXeroPairs,
+                        TenantContext.getCurrentTenant(),organisation)) {
+                    store.failed(item,true,maxAttempts,"RecurringTestMailOrganisationBlocked");
+                    return;
+                }
+            }
             String smtpMessageId = transport.sendPrepared(item.mime(), item.source(), item.id());
             if (!store.accepted(item, smtpMessageId)) {
                 log.warn("Outgoing mail lease expired before acceptance acknowledgement id={}", item.id());
             }
         } catch (Exception ex) {
-            boolean permanent = ex instanceof MailAuthenticationException
+            boolean permanent = recurringTest || ex instanceof MailAuthenticationException
                     || ex instanceof MailParseException || ex instanceof IllegalArgumentException;
             try {
                 if (ex instanceof Microsoft365GraphOutgoingTransport.Microsoft365ThrottleException throttle) {
                     int seconds = Math.max(1, Math.min(throttle.retryAfterSeconds(), 86_400));
                     long untilMillis = System.currentTimeMillis() + seconds * 1000L;
                     graphPausedUntilMillis.accumulateAndGet(untilMillis, Math::max);
-                    store.failed(item, false, maxAttempts, ex.getClass().getSimpleName(), seconds);
+                    store.failed(item, permanent, maxAttempts, ex.getClass().getSimpleName(), seconds);
                 } else {
                     store.failed(item, permanent, maxAttempts, ex.getClass().getSimpleName());
                 }

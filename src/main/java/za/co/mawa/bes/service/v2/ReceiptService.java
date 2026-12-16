@@ -329,6 +329,15 @@ public class ReceiptService {
     @Transactional
     public ReceiptResponseDto cancelReceipt(String receiptId, String reason, String cancelledBy) {
         ReceiptEntity receipt = getReceiptEntity(receiptId);
+        List<ReceiptAllocationEntity> allocations = receiptAllocationRepository.findByReceiptId(receiptId);
+        // Never let an ordinary receipt cancellation reverse the recurring ledger,
+        // release its bank credit, or queue a Xero reversal outside the future controlled reversal path.
+        boolean recurringPayment = invoicePaymentRepository.findByReceiptId(receiptId).stream()
+                .anyMatch(p -> isRecurringInvoice(p.getInvoice()));
+        if (recurringPayment || allocations.stream().anyMatch(a -> a.getAllocationType() == ReceiptAllocationType.INVOICE
+                && a.getReferenceId() != null && !a.getReferenceId().isBlank()
+                && invoiceRepository.findById(a.getReferenceId()).map(this::isRecurringInvoice).orElse(false)))
+            throw new IllegalStateException("Recurring payment requires a dedicated reversal; ordinary cancellation is blocked");
 
         if (receipt.getStatus() == ReceiptStatus.CANCELLED) {
             return getReceipt(receiptId);
@@ -340,7 +349,6 @@ public class ReceiptService {
         receipt.setUpdatedBy(cancelledBy);
         receiptRepository.save(receipt);
 
-        List<ReceiptAllocationEntity> allocations = receiptAllocationRepository.findByReceiptId(receiptId);
         java.util.Set<String> affectedMembershipIds = new java.util.HashSet<>();
         for (ReceiptAllocationEntity allocation : allocations) {
             allocation.setStatus(ReceiptStatus.CANCELLED);
@@ -372,6 +380,10 @@ public class ReceiptService {
         }
 
         return receiptMapper.toDto(receipt, allocations);
+    }
+
+    private boolean isRecurringInvoice(InvoiceEntity invoice) {
+        return invoice != null && za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType());
     }
 
     private void reverseInvoicePayment(ReceiptEntity receipt, String invoiceId,

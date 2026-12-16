@@ -82,6 +82,7 @@ public class TombstoneManagementService {
     private final PaymentRequestRepository paymentRequestRepository;
     private final ReceiptAllocationRepository receiptAllocationRepository;
     private final MembershipClaimRepository claimRepository;
+    private final za.co.mawa.bes.service.v2.MembershipClaimService membershipClaimService;
     private final XeroInvoiceQueueService xeroInvoiceQueueService;
     private final InvoiceRepository invoiceRepository;
     private final InvoiceService invoiceService;
@@ -1047,6 +1048,10 @@ public class TombstoneManagementService {
         }
         MembershipClaimEntity claim = claimRepository.findById(request.getSourceId())
                 .orElseThrow(() -> new IllegalArgumentException("Membership claim not found: " + request.getSourceId()));
+        if (claim.getClaimType() == MembershipClaimType.TOMBSTONE) {
+            membershipClaimService.requireTombstoneEligibleDependent(
+                    claim.getMembershipId(), claim.getDeceasedPartnerId(), claim.getDeceasedType());
+        }
         if (!Set.of(MembershipClaimType.TOMBSTONE, MembershipClaimType.COMBINATION).contains(claim.getClaimType())) {
             throw new IllegalArgumentException("Only TOMBSTONE or COMBINATION claims can fund a tombstone order");
         }
@@ -1104,6 +1109,17 @@ public class TombstoneManagementService {
         Map<String, Object> claim = claims.get(0);
         if (!"TOMBSTONE".equalsIgnoreCase(Objects.toString(claim.get("claim_type"), ""))) {
             throw new IllegalArgumentException("Only TOMBSTONE claims fund an installation request");
+        }
+        Integer eligibleDependent = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM `" + sourceTenant + "`.`membership_dependent` "
+                        + "WHERE membership_id = (SELECT membership_id FROM " + table + " WHERE id = ?) "
+                        + "AND dependent_partner_id = (SELECT deceased_partner_id FROM " + table + " WHERE id = ?) "
+                        + "AND status IN ('ACTIVE', 'DECEASED') AND tombstone_eligible = 1",
+                Integer.class, request.getSourceId(), request.getSourceId());
+        if (eligibleDependent == null || eligibleDependent == 0
+                || !"DEPENDENT".equalsIgnoreCase(Objects.toString(jdbcTemplate.queryForObject(
+                        "SELECT deceased_type FROM " + table + " WHERE id = ?", String.class, request.getSourceId()), ""))) {
+            throw new IllegalArgumentException("External dependent is not approved as Tombstone eligible on the selected membership");
         }
         if (!Set.of("APPROVED", "PAYMENT_PENDING").contains(Objects.toString(claim.get("status"), ""))) {
             throw new IllegalStateException("External claim must be approved and not already settled");

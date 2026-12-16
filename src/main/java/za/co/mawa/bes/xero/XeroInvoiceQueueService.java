@@ -28,6 +28,7 @@ public class XeroInvoiceQueueService {
     private UserAccessService userAccessService;
 
     public void queueInvoiceIfEnabled(InvoiceEntity invoice) {
+        if (invoice != null && za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType())) return;
         if (invoice == null || isBlank(invoice.getId())) {
             return;
         }
@@ -49,6 +50,7 @@ public class XeroInvoiceQueueService {
     }
 
     public void queueExplicitInvoice(InvoiceEntity invoice) {
+        if (invoice != null && za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType())) throw new IllegalStateException("Recurring invoice posting is disabled");
         userAccessService.assertExternalTransactionAllowed("XERO-INVOICE");
         if (!xeroIntegrationSettingsService.isInvoiceIntegrationEnabled() || !xeroIntegrationSettingsService.hasAccountingMapping()) {
             throw new IllegalStateException("Save validated Xero accounting configuration and enable invoice integration first");
@@ -61,6 +63,7 @@ public class XeroInvoiceQueueService {
     }
 
     public void queueInvoice(InvoiceEntity invoice) {
+        if (invoice != null && za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType())) throw new IllegalStateException("Recurring invoice posting is disabled");
         if (invoice == null || isBlank(invoice.getId())) {
             return;
         }

@@ -76,9 +76,12 @@ public class InvoiceApprovalHandler implements ApprovalCompletionHandler, Approv
     }
 
     private InvoiceEntity getInvoice(ApprovalRequestEntity approvalRequest) {
-        return invoiceRepository.findById(approvalRequest.getReferenceId())
+        InvoiceEntity invoice = invoiceRepository.findById(approvalRequest.getReferenceId())
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Invoice not found: " + approvalRequest.getReferenceId()));
+        if (za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoice approval and issuance are disabled");
+        return invoice;
     }
 
     private long value(Long amount) {

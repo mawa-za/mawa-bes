@@ -55,6 +55,11 @@ public class MembershipDependentEntity {
     @Column(name = "effective_to")
     private LocalDate effectiveTo;
 
+    /** Separate, manually approved permission to use this dependent's TOMBSTONE benefit. */
+    @Builder.Default
+    @Column(name = "tombstone_eligible", nullable = false)
+    private Boolean tombstoneEligible = false;
+
     @Column(name = "deceased_date")
     private LocalDate deceasedDate;
 
@@ -82,6 +87,7 @@ public class MembershipDependentEntity {
     @PrePersist
     public void prePersist() {
         if (active == null) active = true;
+        if (tombstoneEligible == null) tombstoneEligible = false;
         if (status == null) status = MembershipDependentStatus.ACTIVE;
         if (effectiveFrom == null) effectiveFrom = LocalDate.now();
         if (createdAt == null) createdAt = LocalDateTime.now();

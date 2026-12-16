@@ -70,6 +70,10 @@ public class InvoicePDFService {
     }
 
     public ByteArrayOutputStream generateInvoicePdf(InvoiceEntity invoice) {
+        return generateInvoicePdf(invoice, false);
+    }
+
+    public ByteArrayOutputStream generateInvoicePdf(InvoiceEntity invoice, boolean testOnly) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (PdfDocument pdf = new PdfDocument(new PdfWriter(out));
              Document document = new Document(pdf)) {
@@ -77,12 +81,16 @@ public class InvoicePDFService {
             PdfFont bold = PdfFontFactory.createFont(StandardFonts.HELVETICA_BOLD);
             PdfFont regular = PdfFontFactory.createFont(StandardFonts.HELVETICA);
 
+            if (testOnly) document.add(new Paragraph("TEST ONLY - DO NOT PAY - NOT FOR CUSTOMER DISTRIBUTION")
+                    .setFont(bold).setFontColor(ColorConstants.RED).setFontSize(13));
             addHeader(document, invoice, bold, regular);
             addRecipientAndMetadata(document, invoice, bold, regular);
             addFuneralIdentitySection(document, invoice, bold, regular);
             addLineItems(document, invoice, bold, regular);
             addTotals(document, invoice, bold, regular);
-            addPaymentInformation(document, invoice, bold, regular);
+            if (testOnly) document.add(new Paragraph("Payment instructions intentionally omitted from this test copy.")
+                    .setFont(bold).setFontColor(ColorConstants.RED).setFontSize(9).setMarginTop(10));
+            else addPaymentInformation(document, invoice, bold, regular);
             addFooter(document, regular);
         } catch (Exception exception) {
             throw new RuntimeException("Error while creating invoice PDF: " + exception.getMessage(), exception);

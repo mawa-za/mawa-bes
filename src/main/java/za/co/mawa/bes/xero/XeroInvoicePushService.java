@@ -82,6 +82,9 @@ public class XeroInvoicePushService {
         InvoiceEntity invoice = invoiceRepository.findByIdWithLines(invoiceId)
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
 
+        if (za.co.mawa.bes.service.InvoiceService.RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoice posting is disabled");
+
         if ("RECONCILIATION_REQUIRED".equalsIgnoreCase(invoice.getIntegrationStatus())) {
             throw new XeroAmbiguousResponseException(
                     "Invoice requires Xero reconciliation before any further write: " + invoiceId);
@@ -486,8 +489,8 @@ public class XeroInvoicePushService {
         return postInvoice(invoiceUrl, accessToken, xeroTenantId, payload, null);
     }
 
-    private JsonNode postInvoice(String invoiceUrl, String accessToken, String xeroTenantId,
-                                 ObjectNode payload, String operationIdentity) throws IOException {
+    JsonNode postInvoice(String invoiceUrl, String accessToken, String xeroTenantId,
+                         ObjectNode payload, String operationIdentity) throws IOException {
         if (!xeroIntegrationSettingsService.isInvoiceIntegrationEnabled()) throw new XeroDispatchPausedException();
         HttpURLConnection connection = null;
         try {
@@ -507,9 +510,14 @@ public class XeroInvoicePushService {
                     ? idempotencyKey(xeroTenantId, invoiceUrl, payload)
                     : operationIdempotencyKey(xeroTenantId, operationIdentity));
             connection.setDoOutput(true);
-
+            byte[] recurringInput = null;
+            // Avoid buffered HttpURLConnection POST replay for the dedicated recurring path.
+            if (operationIdentity != null && (operationIdentity.startsWith("recurring-invoice-create:") || operationIdentity.startsWith("recurring-payment-create:"))) {
+                recurringInput = objectMapper.writeValueAsBytes(payload);
+                connection.setFixedLengthStreamingMode(recurringInput.length);
+            }
             try (OutputStream os = connection.getOutputStream()) {
-                byte[] input = objectMapper.writeValueAsBytes(payload);
+                byte[] input = recurringInput == null ? objectMapper.writeValueAsBytes(payload) : recurringInput;
                 os.write(input, 0, input.length);
             }
 

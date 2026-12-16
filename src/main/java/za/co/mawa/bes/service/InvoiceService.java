@@ -67,7 +67,27 @@ public class InvoiceService {
     @Autowired
     InvoicePDFService invoicePDFService;
 
+    public static final String RECURRING_SOURCE = "RESELLER_RECURRING";
+
     public InvoiceEntity createInvoice(InvoiceEntity invoice) {
+        if (RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalArgumentException("Use the recurring billing workflow");
+        if (invoice.getId() != null && invoiceRepository.findById(invoice.getId())
+                .filter(existing -> RECURRING_SOURCE.equalsIgnoreCase(existing.getSourceType())).isPresent())
+            throw new IllegalArgumentException("Recurring invoices are managed by the billing workflow");
+        return persistNewInvoice(invoice, true);
+    }
+
+    /** Internal entry point; caller must hold the billing period lock and transaction. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public InvoiceEntity createRecurringDraft(InvoiceEntity invoice) {
+        if (!RECURRING_SOURCE.equals(invoice.getSourceType()) || !"DRAFT".equals(invoice.getStatus())
+                || invoice.getId() != null || invoice.getSourceId() == null)
+            throw new IllegalArgumentException("Invalid recurring draft");
+        return persistNewInvoice(invoice, false);
+    }
+
+    private InvoiceEntity persistNewInvoice(InvoiceEntity invoice, boolean queue) {
 //        invoice.setId(UUID.randomUUID().toString());
         try {
             invoice.setInvoiceNo(numberRangeService.generateNumber(TransactionType.INVOICE));
@@ -97,8 +117,8 @@ public class InvoiceService {
 //            payment.setId(UUID.randomUUID().toString());
             payment.setInvoice(invoice); // Ensure proper linkage
         });
-        InvoiceEntity savedInvoice = invoiceRepository.save(invoice);
-        xeroInvoiceQueueService.queueInvoiceIfEnabled(savedInvoice);
+        InvoiceEntity savedInvoice = queue ? invoiceRepository.save(invoice) : invoiceRepository.saveAndFlush(invoice);
+        if (queue) xeroInvoiceQueueService.queueInvoiceIfEnabled(savedInvoice);
         return savedInvoice;
     }
 
@@ -106,6 +126,8 @@ public class InvoiceService {
     public InvoiceEntity updateInvoice(String invoiceId, InvoiceEntity request) {
         InvoiceEntity invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found with ID: " + invoiceId));
+        if (RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoices are managed by the billing workflow");
         invoice.setExternalRef(request.getExternalRef());
         invoice.setPartnerId(request.getPartnerId());
         invoice.setInvoiceDate(request.getInvoiceDate());
@@ -143,6 +165,16 @@ public class InvoiceService {
 
     public Optional<InvoiceEntity> getInvoice(String invoiceId) {
         return invoiceRepository.findById(invoiceId);
+    }
+
+    @Transactional(readOnly = true)
+    public ByteArrayOutputStream generateRecurringTestInvoicePdf(String invoiceId) {
+        InvoiceEntity invoice=invoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new NoSuchElementException("Invoice not found"));
+        if (!RECURRING_SOURCE.equals(invoice.getSourceType()) || !"ISSUED".equals(invoice.getStatus())
+                || !"POSTED".equals(invoice.getIntegrationStatus()) || invoice.getXeroInvoiceId()==null)
+            throw new IllegalStateException("Confirmed recurring invoice required");
+        return invoicePDFService.generateInvoicePdf(invoice,true);
     }
 
     @Transactional(readOnly = true)
@@ -207,6 +239,8 @@ public class InvoiceService {
     public void deleteInvoice(String invoiceId) {
         InvoiceEntity invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found with ID: " + invoiceId));
+        if (RECURRING_SOURCE.equalsIgnoreCase(invoice.getSourceType()))
+            throw new IllegalStateException("Recurring invoices are managed by the billing workflow");
         if (invoice.getXeroInvoiceId() == null || invoice.getXeroInvoiceId().isBlank()) {
             invoiceRepository.deleteById(invoiceId);
             return;
