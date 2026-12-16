@@ -241,6 +241,13 @@ public class ResellerRecurringBillingControllerV2 {
                 "Latest independently reviewed customer mapping required");
         PreviewProposal proposal = proposals.get(0);
         ResellerRecurringBillingTerms.BillingPeriod period = proposal.terms().period(request.periodIndex());
+        // Approved prices are immutable and selected by service-period boundary, not issuance date.
+        List<Long> approvedPrices = jdbc.queryForList("""
+            SELECT price_cents FROM reseller_recurring_billing_price_change
+            WHERE revision_id=? AND status='APPROVED' AND effective_period_index<=?
+            ORDER BY effective_period_index DESC LIMIT 1
+            """,Long.class,revisionId,request.periodIndex());
+        long effectivePrice = approvedPrices.isEmpty() ? proposal.terms().priceCents() : approvedPrices.get(0);
         LocalDate invoiceDate = actualDate == null ? period.invoiceDate() : actualDate;
         Integer products = jdbc.queryForObject("""
             SELECT COUNT(*) FROM product WHERE id = ? AND available_for_sale = TRUE
@@ -265,7 +272,7 @@ public class ResellerRecurringBillingControllerV2 {
         try {
             // Phase 4 prices are expressly before tax, not tenant default inclusive prices.
             // The chosen tax treatment is a scenario, not an approved tax classification.
-            amounts = XeroVatCalculation.calculate(BigDecimal.valueOf(proposal.terms().priceCents(), 2),
+            amounts = XeroVatCalculation.calculate(BigDecimal.valueOf(effectivePrice, 2),
                     standardRate, XeroVatCalculation.PricingMethod.EXCLUSIVE, treatment, policy.registered());
         } catch (IllegalArgumentException ex) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, ex.getMessage());
@@ -423,6 +430,115 @@ public class ResellerRecurringBillingControllerV2 {
         return draftEnabled && autoDraftEnabled && environment != null
                 && za.co.mawa.bes.service.RecurringAutoDraftRules.enabled(environment.getActiveProfiles(),
                         autoDraftTenant, TenantContext.getCurrentTenant());
+    }
+
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-price-change-test-enabled:false}")
+    private boolean priceChangeEnabled;
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-price-change-test-tenant:}")
+    private String priceChangeTenant = "";
+
+    private boolean priceChangeAvailable() {
+        return priceChangeEnabled && environment != null
+                && za.co.mawa.bes.service.RecurringAutoDraftRules.enabled(environment.getActiveProfiles(),
+                    priceChangeTenant, TenantContext.getCurrentTenant());
+    }
+
+    public record PriceChange(long revisionId, int periodIndex, Long priceCents, String evidenceReference) {}
+    public record PriceApproval(long revisionId, long changeId, String evidenceReference) {}
+
+    private String priceEvidence(String value) {
+        if (value == null || value.isBlank() || value.length() > 255)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Price change evidence required");
+        return value.trim();
+    }
+
+    private ResellerRecurringBillingTerms priceChangeTerms(String clientId, String assignment, long revision) {
+        var rows = jdbc.query("""
+            SELECT p.description,p.cycle,p.price_cents,p.first_period_start,p.payment_terms_days
+            FROM reseller_recurring_billing_agreement a
+            JOIN reseller_recurring_billing_proposal p ON p.revision_id=a.revision_id
+            WHERE a.client_tenant_id=? AND a.assignment_id=? AND a.revision_id=?
+              AND a.status='APPROVED_POSTING_DISABLED' FOR UPDATE
+            """, (rs,i) -> new ResellerRecurringBillingTerms(rs.getString(1),rs.getString(2),rs.getLong(3),
+                rs.getObject(4,LocalDate.class),rs.getInt(5)),clientId,assignment,revision);
+        if (rows.size()!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"Current approved agreement required");
+        return rows.get(0);
+    }
+
+    private LocalDate validatePriceBoundary(ResellerRecurringBillingTerms terms, long revision, int index, Long price) {
+        var existing = jdbc.queryForList("SELECT period_index FROM reseller_recurring_billing_period WHERE revision_id=? FOR UPDATE", Integer.class,revision);
+        var approved = jdbc.queryForList("SELECT effective_period_index FROM reseller_recurring_billing_price_change WHERE revision_id=? AND status='APPROVED' FOR UPDATE",Integer.class,revision);
+        try {
+            return za.co.mawa.bes.service.RecurringPriceChangeRules.validate(terms,index,price,
+                LocalDate.now(ZoneId.of("Africa/Johannesburg")),existing,approved);
+        } catch (IllegalArgumentException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,ex.getMessage());
+        }
+    }
+
+    @GetMapping("/agreement/price-changes")
+    public Map<String,Object> priceChanges(@PathVariable String clientId, Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role) {
+        String assignment=authorize(clientId,actor,role);
+        return Map.of("available",priceChangeAvailable(),"changes",jdbc.queryForList("""
+            SELECT c.id AS changeId,c.revision_id AS revisionId,c.effective_period_index AS periodIndex,
+                   c.effective_from AS effectiveFrom,c.price_cents AS priceCents,c.status,
+                   c.proposed_by AS proposedBy,c.proposed_at AS proposedAt,c.proposal_evidence AS proposalEvidence,
+                   c.approved_by AS approvedBy,c.approved_at AS approvedAt,c.approval_evidence AS approvalEvidence
+            FROM reseller_recurring_billing_price_change c JOIN reseller_recurring_billing_agreement a ON a.revision_id=c.revision_id
+            WHERE a.client_tenant_id=? AND a.assignment_id=? ORDER BY c.effective_period_index,c.id
+            """,clientId,assignment));
+    }
+
+    @PostMapping("/agreement/price-changes")
+    @Transactional
+    public Map<String,Object> proposePriceChange(@PathVariable String clientId,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody PriceChange request) {
+        String assignment=authorize(clientId,actor,role);
+        if (!priceChangeAvailable()) throw forbidden();
+        if (request==null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Price change required");
+        String evidence=priceEvidence(request.evidenceReference());
+        assertSharedTenantTransaction();
+        lockClient(clientId);
+        var terms=priceChangeTerms(clientId,assignment,request.revisionId());
+        LocalDate start=validatePriceBoundary(terms,request.revisionId(),request.periodIndex(),request.priceCents());
+        if (!assignment.equals(authorize(clientId,actor,role,start))) throw forbidden();
+        try {
+            jdbc.update("""
+                INSERT INTO reseller_recurring_billing_price_change(revision_id,effective_period_index,effective_from,price_cents,proposed_by,proposal_evidence)
+                VALUES (?,?,?,?,?,?)
+                """,request.revisionId(),request.periodIndex(),start,request.priceCents(),actor.getName(),evidence);
+        } catch (org.springframework.dao.DuplicateKeyException ex) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Price change already exists at this boundary; reload history");
+        }
+        return Map.of("status","PROPOSED","effectiveFrom",start,"periodIndex",request.periodIndex());
+    }
+
+    @PostMapping("/agreement/price-changes/approve")
+    @Transactional
+    public Map<String,Object> approvePriceChange(@PathVariable String clientId,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody PriceApproval request) {
+        String assignment=authorize(clientId,actor,role);
+        if (!priceChangeAvailable() || !access.hasPermission("reseller-recurring-billing-approve",role)) throw forbidden();
+        if (request==null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Price approval required");
+        String evidence=priceEvidence(request.evidenceReference());
+        assertSharedTenantTransaction();
+        lockClient(clientId);
+        var terms=priceChangeTerms(clientId,assignment,request.revisionId());
+        var rows=jdbc.queryForList("SELECT * FROM reseller_recurring_billing_price_change WHERE id=? AND revision_id=? FOR UPDATE",request.changeId(),request.revisionId());
+        if (rows.size()!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"Price proposal not found");
+        var row=rows.get(0);
+        if (actor.getName().trim().equalsIgnoreCase(row.get("proposed_by").toString().trim())) throw forbidden();
+        if ("APPROVED".equals(row.get("status"))) return Map.of("status","APPROVED","changeId",request.changeId());
+        if (!"PROPOSED".equals(row.get("status"))) throw new ResponseStatusException(HttpStatus.CONFLICT,"Price proposal not pending");
+        int index=((Number)row.get("effective_period_index")).intValue();
+        LocalDate start=validatePriceBoundary(terms,request.revisionId(),index,((Number)row.get("price_cents")).longValue());
+        if (!start.toString().equals(row.get("effective_from").toString()) || !assignment.equals(authorize(clientId,actor,role,start))) throw forbidden();
+        if (jdbc.update("""
+            UPDATE reseller_recurring_billing_price_change SET status='APPROVED',approved_by=?,approved_at=CURRENT_TIMESTAMP,approval_evidence=?
+            WHERE id=? AND revision_id=? AND status='PROPOSED'
+            """,actor.getName(),evidence,request.changeId(),request.revisionId())!=1) throw new IllegalStateException("Price approval conflict");
+        return Map.of("status","APPROVED","changeId",request.changeId(),"effectiveFrom",start);
     }
 
     public record AutoDraftSetting(long revisionId, Boolean enabled, String evidenceReference) {}
