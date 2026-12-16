@@ -53,6 +53,12 @@ public class ResellerRecurringBillingControllerV2 {
     private boolean localIssueEnabled;
     @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-catchup-tenants:}")
     private String catchupTenants = "";
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-auto-draft-test-enabled:false}")
+    private boolean autoDraftEnabled;
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-auto-draft-test-tenant:}")
+    private String autoDraftTenant = "";
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.core.env.Environment environment;
     @jakarta.persistence.PersistenceContext
     private jakarta.persistence.EntityManager entityManager;
 
@@ -199,6 +205,11 @@ public class ResellerRecurringBillingControllerV2 {
     private Map<String,Object> calculatePreview(String clientId, long revisionId, Authentication actor, String role,
             VatPreviewRequest request, LocalDate actualDate) {
         String assignment = authorize(clientId, actor, role);
+        return calculateAuthorizedPreview(clientId, assignment, revisionId, request, actualDate);
+    }
+
+    private Map<String,Object> calculateAuthorizedPreview(String clientId, String assignment, long revisionId,
+            VatPreviewRequest request, LocalDate actualDate) {
         if (request == null || request.periodIndex() == null || request.taxTreatment() == null)
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Period index and explicit tax treatment required");
         XeroVatCalculation.TaxTreatment treatment;
@@ -343,11 +354,19 @@ public class ResellerRecurringBillingControllerV2 {
         String assignment = authorize(clientId, actor, role);
         List<Map<String,Object>> rows = jdbc.queryForList("""
             SELECT revision_id AS revisionId, effective_from AS effectiveFrom, tax_treatment AS taxTreatment,
-                   approved_by AS approvedBy, approved_at AS approvedAt, status
+                   approved_by AS approvedBy, approved_at AS approvedAt, status,
+                   auto_draft_enabled AS autoDraftEnabled, auto_draft_changed_by AS autoDraftChangedBy,
+                   auto_draft_changed_at AS autoDraftChangedAt
             FROM reseller_recurring_billing_agreement WHERE client_tenant_id = ? AND assignment_id = ?
             """, clientId, assignment);
         Map<String,Object> result = rows.isEmpty() ? new LinkedHashMap<>(Map.of("status", "NOT_APPROVED"))
                 : new LinkedHashMap<>(rows.get(0));
+        Object autoDraftFlag = result.get("autoDraftEnabled");
+        result.put("autoDraftEnabled", Boolean.TRUE.equals(autoDraftFlag)
+                || (autoDraftFlag instanceof Number n && n.intValue()==1));
+        result.put("autoDraftAvailable", autoDraftAvailable());
+        result.put("autoDraftConfigurationAllowed", access.hasPermission("reseller-recurring-billing-approve", role)
+                && access.hasPermission("reseller-recurring-billing-create-draft", role));
         result.put("draftCreationAllowed", draftEnabled && access.hasPermission("reseller-recurring-billing-create-draft", role));
         if (!rows.isEmpty()) {
             List<Map<String,Object>> last = jdbc.queryForList("""
@@ -356,6 +375,14 @@ public class ResellerRecurringBillingControllerV2 {
                 ORDER BY period_index DESC LIMIT 1
                 """, rows.get(0).get("revisionId"));
             if (!last.isEmpty()) result.put("lastLocalIssue", last.get(0));
+            List<Map<String,Object>> pending = jdbc.queryForList("""
+                SELECT period_index AS periodIndex, period_start AS periodStart, period_end AS periodEnd,
+                    invoice_date AS invoiceDate, due_date AS dueDate, net_cents AS netCents,
+                    tax_cents AS taxCents, total_cents AS totalCents, status, invoice_id AS invoiceId
+                FROM reseller_recurring_billing_period WHERE revision_id=?
+                    AND status IN ('PREPARED_NOT_POSTED','DRAFT_CREATED') ORDER BY period_index LIMIT 1
+                """, rows.get(0).get("revisionId"));
+            if (!pending.isEmpty()) result.put("pendingPeriod", pending.get(0));
         }
         result.put("localIssueAllowed", draftEnabled && localIssueEnabled && access.hasPermission("reseller-recurring-billing-issue-local", role));
         result.put("issuanceBusinessDate", LocalDate.now(ZoneId.of("Africa/Johannesburg")));
@@ -392,6 +419,129 @@ public class ResellerRecurringBillingControllerV2 {
         return za.co.mawa.bes.service.RecurringIssueDates.allowed(catchupTenants, TenantContext.getCurrentTenant());
     }
 
+    private boolean autoDraftAvailable() {
+        return draftEnabled && autoDraftEnabled && environment != null
+                && za.co.mawa.bes.service.RecurringAutoDraftRules.enabled(environment.getActiveProfiles(),
+                        autoDraftTenant, TenantContext.getCurrentTenant());
+    }
+
+    public record AutoDraftSetting(long revisionId, Boolean enabled, String evidenceReference) {}
+
+    /** Employee opt-in/out; never a background or generic invoice permission bypass. */
+    @PostMapping("/agreement/auto-draft")
+    @Transactional
+    public Map<String,Object> setAutoDraft(@PathVariable String clientId, Authentication actor,
+            @RequestHeader(value="X-Role", required=false) String role, @RequestBody AutoDraftSetting request) {
+        String assignment = authorize(clientId, actor, role);
+        if (!access.hasPermission("reseller-recurring-billing-approve", role)
+                || !access.hasPermission("reseller-recurring-billing-create-draft", role)
+                || request == null || request.enabled() == null || (request.enabled() && !autoDraftAvailable())) throw forbidden();
+        String evidence = request.evidenceReference();
+        if (evidence == null || evidence.isBlank() || evidence.length() > 255)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Automation evidence required");
+        assertSharedTenantTransaction();
+        lockClient(clientId);
+        if (jdbc.update("""
+                UPDATE reseller_recurring_billing_agreement SET auto_draft_enabled=?,
+                    auto_draft_changed_by=?, auto_draft_changed_at=CURRENT_TIMESTAMP
+                WHERE revision_id=? AND client_tenant_id=? AND assignment_id=? AND status='APPROVED_POSTING_DISABLED'
+                """, request.enabled(), actor.getName(), request.revisionId(), clientId, assignment) != 1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Approved agreement revision required");
+        jdbc.update("""
+                INSERT INTO reseller_recurring_billing_auto_draft_audit(revision_id,enabled,changed_by,evidence_reference)
+                VALUES (?,?,?,?)
+                """, request.revisionId(), request.enabled(), actor.getName(), evidence.trim());
+        return Map.of("revisionId", request.revisionId(), "autoDraftEnabled", request.enabled());
+    }
+
+    /** Not an HTTP endpoint. Only the scheduler's trusted BGUSER context can enter. */
+    @Transactional
+    public String processAutomaticDraft(String clientId, long expectedRevision) {
+        var actor = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        if (clientId==null || clientId.isBlank() || clientId.length()>64 || expectedRevision<=0
+                || !autoDraftAvailable() || !UserContext.isBackgroundSession() || UserContext.isPlatformSession()
+                || UserContext.getHandoffId() != null || UserContext.getSupportGrantId() != null
+                || UserContext.isExternalTransactionsBlocked() || actor == null || !actor.isAuthenticated()
+                || !"BGUSER".equals(actor.getName()) || !"BGUSER".equals(UserContext.getCurrentUser())
+                || UserContext.getCurrentUserId() == null || UserContext.getCurrentUserId().isBlank()
+                || !"BACKGROUND".equals(UserContext.getAccessScope())) throw forbidden();
+        assertSharedTenantTransaction();
+        // Take the client lock before any consistent table read. This matters for MySQL REPEATABLE READ.
+        lockClient(clientId);
+        Integer identity = jdbc.queryForObject("""
+                SELECT COUNT(*) FROM `user` WHERE id=? AND username='BGUSER' AND status='ACTIVE'
+                   AND access_scope='BACKGROUND' AND is_system_managed=TRUE AND is_protected=TRUE
+                """, Integer.class, UserContext.getCurrentUserId());
+        if (identity == null || identity != 1) throw forbidden();
+        List<Map<String,Object>> rows = jdbc.queryForList("""
+                SELECT a.assignment_id, a.effective_from, p.description, p.cycle, p.price_cents,
+                       p.first_period_start, p.payment_terms_days
+                FROM reseller_recurring_billing_agreement a
+                JOIN reseller_recurring_billing_proposal p ON p.revision_id=a.revision_id
+                WHERE a.client_tenant_id=? AND a.revision_id=? AND a.auto_draft_enabled=TRUE
+                  AND a.status='APPROVED_POSTING_DISABLED' FOR UPDATE
+                """, clientId, expectedRevision);
+        if (rows.isEmpty()) return "DISABLED";
+        if (rows.size()!=1) throw new IllegalStateException("Ambiguous approved agreement");
+        var row=rows.get(0);
+        String assignment=(String)row.get("assignment_id");
+        List<Map<String,Object>> periods=jdbc.queryForList("""
+                SELECT period_index,status,period_start,period_end,invoice_date,due_date FROM reseller_recurring_billing_period
+                WHERE revision_id=? ORDER BY period_index FOR UPDATE
+                """, expectedRevision);
+        var terms=new ResellerRecurringBillingTerms((String)row.get("description"),(String)row.get("cycle"),
+                ((Number)row.get("price_cents")).longValue(),LocalDate.parse(row.get("first_period_start").toString()),
+                ((Number)row.get("payment_terms_days")).intValue());
+        var ledger = periods.stream().map(p -> new za.co.mawa.bes.service.RecurringAutoDraftRules.LedgerPeriod(
+                ((Number)p.get("period_index")).intValue(), (String)p.get("status"),
+                LocalDate.parse(p.get("period_start").toString()), LocalDate.parse(p.get("period_end").toString()),
+                LocalDate.parse(p.get("invoice_date").toString()), LocalDate.parse(p.get("due_date").toString()))).toList();
+        var decision = za.co.mawa.bes.service.RecurringAutoDraftRules.next(terms, ledger,
+                LocalDate.now(ZoneId.of("Africa/Johannesburg")));
+        if (!"DUE".equals(decision.status())) return decision.status();
+        int index=decision.index();
+        var period=terms.period(index);
+        if (period.start().isBefore(LocalDate.parse(row.get("effective_from").toString())))
+            throw new IllegalStateException("Period predates approved agreement");
+        verifyBackgroundAssignment(clientId,assignment,period.start());
+        var prepared=prepareAuthorizedPeriod(clientId,assignment,"BGUSER",true,null,null);
+        if (!"PREPARED_NOT_POSTED".equals(prepared.get("status"))
+                || ((Number)prepared.get("periodIndex")).intValue()!=index)
+            throw new IllegalStateException("Unexpected prepared period");
+        createAuthorizedDraft(clientId,assignment,index,true,null,null);
+        return "DRAFT_CREATED";
+    }
+
+    /** Machine-only authoritative assignment read, independent of employee client access. */
+    private void verifyBackgroundAssignment(String clientId,String assignment,LocalDate serviceStart) {
+        String tenant=TenantContext.getCurrentTenant();
+        if (!autoDraftAvailable() || !UserContext.isBackgroundSession() || tenant.equals(clientId)) throw forbidden();
+        LocalDate today=LocalDate.now(ZoneId.of("Africa/Johannesburg"));
+        try {
+            JsonNode profile=json.readTree(admin.getResellerProfile(tenant));
+            if (!tenant.equals(profile.path("tenantId").asText()) || !"ACTIVE".equals(profile.path("status").asText())
+                    || !profile.path("mayInvoiceClients").asBoolean(false)
+                    || profile.path("agreementStartDate").asText("").isBlank()
+                    || !valid(profile,"agreementStartDate","agreementEndDate",serviceStart)
+                    || !valid(profile,"agreementStartDate","agreementEndDate",today)) throw forbidden();
+            JsonNode assignments=json.readTree(admin.getResellerAssignments(tenant));
+            if (!assignments.isArray()) throw forbidden();
+            int matches=0;
+            for (JsonNode a:assignments) {
+                if (tenant.equals(a.path("resellerTenantId").asText()) && clientId.equals(a.path("clientTenantId").asText())
+                        && "ACTIVE".equals(a.path("status").asText()) && "ACTIVE".equals(a.path("clientTenantStatus").asText())
+                        && "RESELLER_TO_CLIENT".equals(a.path("billingResponsibility").asText())
+                        && a.path("primaryReseller").asBoolean(false) && valid(a,"validFrom","validTo",today)) {
+                    if (!assignment.equals(a.path("id").asText()) || a.path("validFrom").asText("").isBlank()
+                            || !valid(a,"validFrom","validTo",serviceStart)) throw forbidden();
+                    matches++;
+                }
+            }
+            if (matches!=1) throw forbidden();
+        } catch (ResponseStatusException ex) { throw ex; }
+        catch (Exception ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Unable to verify automatic billing eligibility"); }
+    }
+
     /** Persist a due-period calculation snapshot, without allocating an invoice number or posting. */
     @PostMapping("/agreement/prepare-next-period")
     @Transactional
@@ -399,6 +549,10 @@ public class ResellerRecurringBillingControllerV2 {
             @RequestHeader(value="X-Role", required=false) String role) {
         String assignment = authorize(clientId, actor, role);
         if (!access.hasPermission("reseller-recurring-billing-approve", role)) throw forbidden();
+        return prepareAuthorizedPeriod(clientId, assignment, actor.getName(), false, actor, role);
+    }
+
+    private Map<String,Object> prepareAuthorizedPeriod(String clientId, String assignment, String actorName, boolean background, Authentication actor, String role) {
         lockClient(clientId);
         List<Map<String,Object>> agreements = jdbc.queryForList("""
             SELECT revision_id AS revisionId, tax_treatment AS taxTreatment
@@ -419,8 +573,10 @@ public class ResellerRecurringBillingControllerV2 {
         Integer unfinished = jdbc.queryForObject("SELECT COUNT(*) FROM reseller_recurring_billing_period WHERE revision_id = ? AND status <> 'LOCAL_ISSUED'", Integer.class, revision);
         if (unfinished == null || unfinished != 0) throw new IllegalStateException("Unrecognised billing period status; reconciliation required");
         Integer index = jdbc.queryForObject("SELECT COALESCE(MAX(period_index) + 1, 0) FROM reseller_recurring_billing_period WHERE revision_id = ?", Integer.class, revision);
-        Map<String,Object> preview = vatPreview(clientId, revision, actor, role,
-                new VatPreviewRequest(index, (String) agreements.get(0).get("taxTreatment")));
+        var request = new VatPreviewRequest(index, (String) agreements.get(0).get("taxTreatment"));
+        Map<String,Object> preview = background ? calculateAuthorizedPreview(clientId, assignment, revision, request, null)
+                : vatPreview(clientId, revision, actor, role, request);
+        if (background) verifyBackgroundAssignment(clientId, assignment, (LocalDate) preview.get("periodStart"));
         LocalDate invoiceDate = (LocalDate) preview.get("illustrativeInvoiceDate");
         if (invoiceDate.isAfter(LocalDate.now(ZoneId.of("Africa/Johannesburg"))))
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Billing period is not due");
@@ -432,7 +588,7 @@ public class ResellerRecurringBillingControllerV2 {
             """, revision, index, preview.get("periodStart"), preview.get("periodEnd"), invoiceDate,
                 preview.get("illustrativeDueDate"), preview.get("netCents"), preview.get("taxCents"),
                 preview.get("totalCents"), preview.get("vatPolicyId"), preview.get("vatRatePercent"),
-                preview.get("taxTreatment"), actor.getName());
+                preview.get("taxTreatment"), actorName);
         preview.put("status", "PREPARED_NOT_POSTED");
         return preview;
     }
@@ -444,6 +600,10 @@ public class ResellerRecurringBillingControllerV2 {
             Authentication actor, @RequestHeader(value="X-Role", required=false) String role) {
         String assignment = authorize(clientId, actor, role);
         if (!draftEnabled || !access.hasPermission("reseller-recurring-billing-create-draft", role)) throw forbidden();
+        return createAuthorizedDraft(clientId, assignment, periodIndex, false, actor, role);
+    }
+
+    private Map<String,Object> createAuthorizedDraft(String clientId, String assignment, int periodIndex, boolean background, Authentication actor, String role) {
         assertSharedTenantTransaction();
         lockClient(clientId);
         List<Map<String,Object>> rows = jdbc.queryForList("""
@@ -469,8 +629,10 @@ public class ResellerRecurringBillingControllerV2 {
         if (!"PREPARED_NOT_POSTED".equals(row.get("status")) || row.get("invoice_id") != null)
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Period cannot generate a draft");
         long revision = ((Number) row.get("revision_id")).longValue();
-        Map<String,Object> preview = vatPreview(clientId, revision, actor, role,
-                new VatPreviewRequest(periodIndex, (String) row.get("tax_treatment")));
+        var request = new VatPreviewRequest(periodIndex, (String) row.get("tax_treatment"));
+        Map<String,Object> preview = background ? calculateAuthorizedPreview(clientId, assignment, revision, request, null)
+                : vatPreview(clientId, revision, actor, role, request);
+        if (background) verifyBackgroundAssignment(clientId, assignment, (LocalDate) preview.get("periodStart"));
         long net = ((Number) row.get("net_cents")).longValue();
         long tax = ((Number) row.get("tax_cents")).longValue();
         long total = ((Number) row.get("total_cents")).longValue();
