@@ -361,7 +361,7 @@ public class ResellerRecurringBillingControllerV2 {
         String assignment = authorize(clientId, actor, role);
         List<Map<String,Object>> rows = jdbc.queryForList("""
             SELECT revision_id AS revisionId, effective_from AS effectiveFrom, tax_treatment AS taxTreatment,
-                   approved_by AS approvedBy, approved_at AS approvedAt, status,
+                   approved_by AS approvedBy, approved_at AS approvedAt, status, lifecycle_state AS lifecycleState,
                    auto_draft_enabled AS autoDraftEnabled, auto_draft_changed_by AS autoDraftChangedBy,
                    auto_draft_changed_at AS autoDraftChangedAt
             FROM reseller_recurring_billing_agreement WHERE client_tenant_id = ? AND assignment_id = ?
@@ -374,7 +374,8 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("autoDraftAvailable", autoDraftAvailable());
         result.put("autoDraftConfigurationAllowed", access.hasPermission("reseller-recurring-billing-approve", role)
                 && access.hasPermission("reseller-recurring-billing-create-draft", role));
-        result.put("draftCreationAllowed", draftEnabled && access.hasPermission("reseller-recurring-billing-create-draft", role));
+        result.put("lifecycleAvailable", lifecycleAvailable());
+        result.put("draftCreationAllowed", draftEnabled && "ACTIVE".equals(result.get("lifecycleState")) && access.hasPermission("reseller-recurring-billing-create-draft", role));
         if (!rows.isEmpty()) {
             List<Map<String,Object>> last = jdbc.queryForList("""
                 SELECT period_index AS periodIndex, invoice_id AS invoiceId, status, local_issued_at AS localIssuedAt, actual_invoice_date AS actualInvoiceDate, actual_due_date AS actualDueDate
@@ -458,7 +459,7 @@ public class ResellerRecurringBillingControllerV2 {
             FROM reseller_recurring_billing_agreement a
             JOIN reseller_recurring_billing_proposal p ON p.revision_id=a.revision_id
             WHERE a.client_tenant_id=? AND a.assignment_id=? AND a.revision_id=?
-              AND a.status='APPROVED_POSTING_DISABLED' FOR UPDATE
+              AND a.status='APPROVED_POSTING_DISABLED' AND a.lifecycle_state='ACTIVE' FOR UPDATE
             """, (rs,i) -> new ResellerRecurringBillingTerms(rs.getString(1),rs.getString(2),rs.getLong(3),
                 rs.getObject(4,LocalDate.class),rs.getInt(5)),clientId,assignment,revision);
         if (rows.size()!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"Current approved agreement required");
@@ -541,6 +542,134 @@ public class ResellerRecurringBillingControllerV2 {
         return Map.of("status","APPROVED","changeId",request.changeId(),"effectiveFrom",start);
     }
 
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail.lifecycle-test-enabled:false}")
+    private boolean lifecycleEnabled;
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail.lifecycle-test-tenant:}")
+    private String lifecycleTenant = "";
+
+    private boolean lifecycleAvailable() {
+        return lifecycleEnabled && environment != null
+            && za.co.mawa.bes.service.RecurringAutoDraftRules.enabled(environment.getActiveProfiles(),
+                lifecycleTenant, TenantContext.getCurrentTenant());
+    }
+
+    public record LifecycleRequest(long revisionId, String action, String evidenceReference) {}
+    public record LifecycleApproval(long revisionId, long requestId, String evidenceReference) {}
+
+    private String lockedLifecycle(String client, String assignment, long revision) {
+        var rows=jdbc.queryForList("""
+            SELECT lifecycle_state FROM reseller_recurring_billing_agreement
+            WHERE client_tenant_id=? AND assignment_id=? AND revision_id=?
+              AND status='APPROVED_POSTING_DISABLED' FOR UPDATE
+            """,String.class,client,assignment,revision);
+        if (rows.size()!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"Approved agreement required");
+        return rows.get(0);
+    }
+
+    @GetMapping("/agreement/lifecycle")
+    public Map<String,Object> lifecycleHistory(@PathVariable String clientId, Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role) {
+        String assignment=authorize(clientId,actor,role);
+        return Map.of("available",lifecycleAvailable(),"changes",jdbc.queryForList("""
+            SELECT c.id AS requestId,c.revision_id AS revisionId,c.from_state AS fromState,c.to_state AS toState,
+                c.status,c.proposed_by AS proposedBy,c.proposed_at AS proposedAt,c.proposal_evidence AS proposalEvidence,
+                c.approved_by AS approvedBy,c.approved_at AS approvedAt,c.approval_evidence AS approvalEvidence,
+                c.withdrawn_by AS withdrawnBy,c.withdrawn_at AS withdrawnAt,c.withdrawal_evidence AS withdrawalEvidence
+            FROM reseller_recurring_billing_lifecycle c JOIN reseller_recurring_billing_agreement a ON a.revision_id=c.revision_id
+            WHERE a.client_tenant_id=? AND a.assignment_id=? ORDER BY c.id DESC
+            """,clientId,assignment));
+    }
+
+    @PostMapping("/agreement/lifecycle")
+    @Transactional
+    public Map<String,Object> proposeLifecycle(@PathVariable String clientId,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody LifecycleRequest request) {
+        String assignment=authorize(clientId,actor,role);
+        if (!lifecycleAvailable() || request==null) throw forbidden();
+        String evidence=priceEvidence(request.evidenceReference());
+        assertSharedTenantTransaction(); lockClient(clientId);
+        String from=lockedLifecycle(clientId,assignment,request.revisionId());
+        String to=lifecycleTarget(from,request.action());
+        Integer pending=jdbc.queryForObject("SELECT COUNT(*) FROM reseller_recurring_billing_lifecycle WHERE revision_id=? AND status='PROPOSED'",Integer.class,request.revisionId());
+        if (pending==null || pending!=0) throw new ResponseStatusException(HttpStatus.CONFLICT,"Pending lifecycle request exists");
+        jdbc.update("""
+            INSERT INTO reseller_recurring_billing_lifecycle(revision_id,from_state,to_state,proposed_by,proposal_evidence)
+            VALUES (?,?,?,?,?)
+            """,request.revisionId(),from,to,actor.getName(),evidence);
+        return Map.of("status","PROPOSED","fromState",from,"toState",to);
+    }
+
+    private String lifecycleTarget(String from,String action) {
+        try { return za.co.mawa.bes.service.RecurringLifecycleRules.target(from,action); }
+        catch (IllegalArgumentException ex) { throw new ResponseStatusException(HttpStatus.CONFLICT,ex.getMessage()); }
+    }
+
+    @PostMapping("/agreement/lifecycle/approve")
+    @Transactional
+    public Map<String,Object> approveLifecycle(@PathVariable String clientId,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody LifecycleApproval request) {
+        String assignment=authorize(clientId,actor,role);
+        if (!lifecycleAvailable() || request==null || !access.hasPermission("reseller-recurring-billing-approve",role)) throw forbidden();
+        String evidence=priceEvidence(request.evidenceReference());
+        assertSharedTenantTransaction(); lockClient(clientId);
+        String from=lockedLifecycle(clientId,assignment,request.revisionId());
+        var rows=jdbc.queryForList("SELECT * FROM reseller_recurring_billing_lifecycle WHERE id=? AND revision_id=? FOR UPDATE",request.requestId(),request.revisionId());
+        if (rows.size()!=1) throw new ResponseStatusException(HttpStatus.CONFLICT,"Lifecycle request not found");
+        var row=rows.get(0);
+        if (actor.getName().trim().equalsIgnoreCase(row.get("proposed_by").toString().trim())) throw forbidden();
+        String to=(String)row.get("to_state");
+        if ("APPROVED".equals(row.get("status"))) return Map.of("status","APPROVED","lifecycleState",from);
+        if (!"PROPOSED".equals(row.get("status")) || !from.equals(row.get("from_state")))
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Lifecycle request is stale");
+        String action=switch(to) {case "SUSPENDED" -> "SUSPEND"; case "ACTIVE" -> "REACTIVATE"; case "CANCELLED" -> "CANCEL"; default -> "";};
+        if (!to.equals(lifecycleTarget(from,action))) throw forbidden();
+        var ledger=jdbc.queryForList("SELECT period_index,status FROM reseller_recurring_billing_period WHERE revision_id=? ORDER BY period_index FOR UPDATE",request.revisionId());
+        int next=0;
+        for (var period:ledger) {
+            if (((Number)period.get("period_index")).intValue()!=next++ || !"LOCAL_ISSUED".equals(period.get("status")))
+                throw new ResponseStatusException(HttpStatus.CONFLICT,"Resolve unfinished or inconsistent billing periods first");
+        }
+        if ("CANCELLED".equals(to)) {
+            var terms=jdbc.query("""
+                SELECT description,cycle,price_cents,first_period_start,payment_terms_days
+                FROM reseller_recurring_billing_proposal WHERE revision_id=? FOR UPDATE
+                """,(rs,i)->new ResellerRecurringBillingTerms(rs.getString(1),rs.getString(2),rs.getLong(3),rs.getObject(4,LocalDate.class),rs.getInt(5)),request.revisionId());
+            if (terms.size()!=1 || !terms.get(0).period(next).start().equals(LocalDate.now(ZoneId.of("Africa/Johannesburg"))))
+                throw new ResponseStatusException(HttpStatus.CONFLICT,"Cancellation requires the next unbilled service period to start today; no proration or arrears waiver");
+        }
+        if (jdbc.update("""
+            UPDATE reseller_recurring_billing_agreement SET lifecycle_state=?,auto_draft_enabled=FALSE,
+                auto_draft_changed_by=?,auto_draft_changed_at=CURRENT_TIMESTAMP
+            WHERE revision_id=? AND lifecycle_state=?
+            """,to,actor.getName(),request.revisionId(),from)!=1) throw new IllegalStateException("Lifecycle state conflict");
+        jdbc.update("""
+            INSERT INTO reseller_recurring_billing_auto_draft_audit(revision_id,enabled,changed_by,evidence_reference)
+            VALUES (?,FALSE,?,?)
+            """,request.revisionId(),actor.getName(),evidence);
+        if (jdbc.update("""
+            UPDATE reseller_recurring_billing_lifecycle SET status='APPROVED',approved_by=?,approved_at=CURRENT_TIMESTAMP,approval_evidence=?
+            WHERE id=? AND revision_id=? AND status='PROPOSED'
+            """,actor.getName(),evidence,request.requestId(),request.revisionId())!=1) throw new IllegalStateException("Lifecycle approval conflict");
+        return Map.of("status","APPROVED","lifecycleState",to);
+    }
+
+    @PostMapping("/agreement/lifecycle/withdraw")
+    @Transactional
+    public Map<String,Object> withdrawLifecycle(@PathVariable String clientId,Authentication actor,
+            @RequestHeader(value="X-Role",required=false) String role,@RequestBody LifecycleApproval request) {
+        String assignment=authorize(clientId,actor,role);
+        if (!lifecycleAvailable() || request==null) throw forbidden();
+        String evidence=priceEvidence(request.evidenceReference());
+        assertSharedTenantTransaction(); lockClient(clientId);
+        lockedLifecycle(clientId,assignment,request.revisionId());
+        if (jdbc.update("""
+            UPDATE reseller_recurring_billing_lifecycle SET status='WITHDRAWN',withdrawn_by=?,withdrawn_at=CURRENT_TIMESTAMP,withdrawal_evidence=?
+            WHERE id=? AND revision_id=? AND status='PROPOSED' AND proposed_by=?
+            """,actor.getName(),evidence,request.requestId(),request.revisionId(),actor.getName())!=1)
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Own pending lifecycle request required");
+        return Map.of("status","WITHDRAWN","requestId",request.requestId());
+    }
+
     public record AutoDraftSetting(long revisionId, Boolean enabled, String evidenceReference) {}
 
     /** Employee opt-in/out; never a background or generic invoice permission bypass. */
@@ -560,8 +689,8 @@ public class ResellerRecurringBillingControllerV2 {
         if (jdbc.update("""
                 UPDATE reseller_recurring_billing_agreement SET auto_draft_enabled=?,
                     auto_draft_changed_by=?, auto_draft_changed_at=CURRENT_TIMESTAMP
-                WHERE revision_id=? AND client_tenant_id=? AND assignment_id=? AND status='APPROVED_POSTING_DISABLED'
-                """, request.enabled(), actor.getName(), request.revisionId(), clientId, assignment) != 1)
+                WHERE revision_id=? AND client_tenant_id=? AND assignment_id=? AND status='APPROVED_POSTING_DISABLED' AND (lifecycle_state='ACTIVE' OR ?=FALSE)
+                """, request.enabled(), actor.getName(), request.revisionId(), clientId, assignment, request.enabled()) != 1)
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Approved agreement revision required");
         jdbc.update("""
                 INSERT INTO reseller_recurring_billing_auto_draft_audit(revision_id,enabled,changed_by,evidence_reference)
@@ -595,7 +724,7 @@ public class ResellerRecurringBillingControllerV2 {
                 FROM reseller_recurring_billing_agreement a
                 JOIN reseller_recurring_billing_proposal p ON p.revision_id=a.revision_id
                 WHERE a.client_tenant_id=? AND a.revision_id=? AND a.auto_draft_enabled=TRUE
-                  AND a.status='APPROVED_POSTING_DISABLED' FOR UPDATE
+                  AND a.status='APPROVED_POSTING_DISABLED' AND a.lifecycle_state='ACTIVE' FOR UPDATE
                 """, clientId, expectedRevision);
         if (rows.isEmpty()) return "DISABLED";
         if (rows.size()!=1) throw new IllegalStateException("Ambiguous approved agreement");
@@ -669,11 +798,12 @@ public class ResellerRecurringBillingControllerV2 {
     }
 
     private Map<String,Object> prepareAuthorizedPeriod(String clientId, String assignment, String actorName, boolean background, Authentication actor, String role) {
+        assertSharedTenantTransaction();
         lockClient(clientId);
         List<Map<String,Object>> agreements = jdbc.queryForList("""
             SELECT revision_id AS revisionId, tax_treatment AS taxTreatment
             FROM reseller_recurring_billing_agreement WHERE client_tenant_id = ? AND assignment_id = ?
-                AND status = 'APPROVED_POSTING_DISABLED'
+                AND status = 'APPROVED_POSTING_DISABLED' AND lifecycle_state='ACTIVE' FOR UPDATE
             """, clientId, assignment);
         if (agreements.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "Approved agreement required");
         long revision = ((Number) agreements.get(0).get("revisionId")).longValue();
@@ -729,7 +859,7 @@ public class ResellerRecurringBillingControllerV2 {
             JOIN reseller_recurring_billing_proposal p ON p.revision_id = a.revision_id
             JOIN reseller_recurring_billing_mapping_review r ON r.revision_id = a.revision_id
             WHERE a.client_tenant_id = ? AND a.assignment_id = ? AND l.period_index = ?
-              AND a.status = 'APPROVED_POSTING_DISABLED'
+              AND a.status = 'APPROVED_POSTING_DISABLED' AND a.lifecycle_state='ACTIVE'
             FOR UPDATE
             """, clientId, assignment, periodIndex);
         if (rows.size() != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "Prepared period required");
