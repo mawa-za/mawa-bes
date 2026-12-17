@@ -242,12 +242,23 @@ public class ResellerRecurringBillingControllerV2 {
         PreviewProposal proposal = proposals.get(0);
         ResellerRecurringBillingTerms.BillingPeriod period = proposal.terms().period(request.periodIndex());
         // Approved prices are immutable and selected by service-period boundary, not issuance date.
-        List<Long> approvedPrices = jdbc.queryForList("""
-            SELECT price_cents FROM reseller_recurring_billing_price_change
+        var approvedPrices = jdbc.query("""
+            SELECT effective_period_index,effective_from,price_cents FROM reseller_recurring_billing_price_change
             WHERE revision_id=? AND status='APPROVED' AND effective_period_index<=?
-            ORDER BY effective_period_index DESC LIMIT 1
-            """,Long.class,revisionId,request.periodIndex());
-        long effectivePrice = approvedPrices.isEmpty() ? proposal.terms().priceCents() : approvedPrices.get(0);
+            ORDER BY effective_period_index DESC LIMIT 2
+            """, (rs,i) -> new PriceSlice(rs.getInt(1),rs.getObject(2,LocalDate.class),rs.getLong(3)),revisionId,request.periodIndex());
+        long effectivePrice = proposal.terms().priceCents();
+        if (!approvedPrices.isEmpty()) {
+            var latest=approvedPrices.get(0);
+            var approvedPeriod=proposal.terms().period(latest.index());
+            if (latest.date()==null || latest.date().isBefore(approvedPeriod.start()) || latest.date().isAfter(approvedPeriod.end()))
+                throw new ResponseStatusException(HttpStatus.CONFLICT,"Invalid approved price effective date");
+            effectivePrice=latest.cents();
+            if (latest.index()==request.periodIndex()) {
+                long previous=approvedPrices.size()==2?approvedPrices.get(1).cents():proposal.terms().priceCents();
+                effectivePrice=za.co.mawa.bes.service.RecurringProrationRules.blend(period,latest.date(),previous,latest.cents());
+            }
+        }
         LocalDate invoiceDate = actualDate == null ? period.invoiceDate() : actualDate;
         Integer products = jdbc.queryForObject("""
             SELECT COUNT(*) FROM product WHERE id = ? AND available_for_sale = TRUE
@@ -444,7 +455,14 @@ public class ResellerRecurringBillingControllerV2 {
                     priceChangeTenant, TenantContext.getCurrentTenant());
     }
 
-    public record PriceChange(long revisionId, int periodIndex, Long priceCents, String evidenceReference) {}
+    private record PriceSlice(int index, LocalDate date, long cents) {}
+    @org.springframework.beans.factory.annotation.Value("${mawa.recurring-billing.retail-proration-test-enabled:false}")
+    private boolean prorationEnabled;
+    public record PriceChange(long revisionId, int periodIndex, Long priceCents, String evidenceReference, LocalDate effectiveFrom) {
+        public PriceChange(long revisionId,int periodIndex,Long priceCents,String evidenceReference) {
+            this(revisionId,periodIndex,priceCents,evidenceReference,null);
+        }
+    }
     public record PriceApproval(long revisionId, long changeId, String evidenceReference) {}
 
     private String priceEvidence(String value) {
@@ -466,12 +484,12 @@ public class ResellerRecurringBillingControllerV2 {
         return rows.get(0);
     }
 
-    private LocalDate validatePriceBoundary(ResellerRecurringBillingTerms terms, long revision, int index, Long price) {
+    private LocalDate validatePriceBoundary(ResellerRecurringBillingTerms terms, long revision, int index, Long price, LocalDate effectiveFrom) {
         var existing = jdbc.queryForList("SELECT period_index FROM reseller_recurring_billing_period WHERE revision_id=? FOR UPDATE", Integer.class,revision);
         var approved = jdbc.queryForList("SELECT effective_period_index FROM reseller_recurring_billing_price_change WHERE revision_id=? AND status='APPROVED' FOR UPDATE",Integer.class,revision);
         try {
-            return za.co.mawa.bes.service.RecurringPriceChangeRules.validate(terms,index,price,
-                LocalDate.now(ZoneId.of("Africa/Johannesburg")),existing,approved);
+            return za.co.mawa.bes.service.RecurringProrationRules.validate(terms,index,price,effectiveFrom,
+                LocalDate.now(ZoneId.of("Africa/Johannesburg")),existing,approved,prorationEnabled);
         } catch (IllegalArgumentException ex) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,ex.getMessage());
         }
@@ -481,7 +499,7 @@ public class ResellerRecurringBillingControllerV2 {
     public Map<String,Object> priceChanges(@PathVariable String clientId, Authentication actor,
             @RequestHeader(value="X-Role",required=false) String role) {
         String assignment=authorize(clientId,actor,role);
-        return Map.of("available",priceChangeAvailable(),"changes",jdbc.queryForList("""
+        return Map.of("available",priceChangeAvailable(),"prorationAvailable",priceChangeAvailable() && prorationEnabled,"changes",jdbc.queryForList("""
             SELECT c.id AS changeId,c.revision_id AS revisionId,c.effective_period_index AS periodIndex,
                    c.effective_from AS effectiveFrom,c.price_cents AS priceCents,c.status,
                    c.proposed_by AS proposedBy,c.proposed_at AS proposedAt,c.proposal_evidence AS proposalEvidence,
@@ -502,7 +520,7 @@ public class ResellerRecurringBillingControllerV2 {
         assertSharedTenantTransaction();
         lockClient(clientId);
         var terms=priceChangeTerms(clientId,assignment,request.revisionId());
-        LocalDate start=validatePriceBoundary(terms,request.revisionId(),request.periodIndex(),request.priceCents());
+        LocalDate start=validatePriceBoundary(terms,request.revisionId(),request.periodIndex(),request.priceCents(),request.effectiveFrom());
         if (!assignment.equals(authorize(clientId,actor,role,start))) throw forbidden();
         try {
             jdbc.update("""
@@ -533,7 +551,7 @@ public class ResellerRecurringBillingControllerV2 {
         if ("APPROVED".equals(row.get("status"))) return Map.of("status","APPROVED","changeId",request.changeId());
         if (!"PROPOSED".equals(row.get("status"))) throw new ResponseStatusException(HttpStatus.CONFLICT,"Price proposal not pending");
         int index=((Number)row.get("effective_period_index")).intValue();
-        LocalDate start=validatePriceBoundary(terms,request.revisionId(),index,((Number)row.get("price_cents")).longValue());
+        LocalDate start=validatePriceBoundary(terms,request.revisionId(),index,((Number)row.get("price_cents")).longValue(),LocalDate.parse(row.get("effective_from").toString()));
         if (!start.toString().equals(row.get("effective_from").toString()) || !assignment.equals(authorize(clientId,actor,role,start))) throw forbidden();
         if (jdbc.update("""
             UPDATE reseller_recurring_billing_price_change SET status='APPROVED',approved_by=?,approved_at=CURRENT_TIMESTAMP,approval_evidence=?
