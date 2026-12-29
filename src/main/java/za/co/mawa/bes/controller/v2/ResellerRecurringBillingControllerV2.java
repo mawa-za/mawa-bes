@@ -11,6 +11,7 @@ import org.springframework.web.server.ResponseStatusException;
 import za.co.mawa.bes.configuration.context.TenantContext;
 import za.co.mawa.bes.configuration.context.UserContext;
 import za.co.mawa.bes.service.ResellerRecurringBillingTerms;
+import za.co.mawa.bes.service.RecurringProrationRules;
 import za.co.mawa.bes.service.TenantAdminService;
 import za.co.mawa.bes.service.UserAccessService;
 import za.co.mawa.bes.xero.XeroVatCalculation;
@@ -248,6 +249,7 @@ public class ResellerRecurringBillingControllerV2 {
             ORDER BY effective_period_index DESC LIMIT 2
             """, (rs,i) -> new PriceSlice(rs.getInt(1),rs.getObject(2,LocalDate.class),rs.getLong(3)),revisionId,request.periodIndex());
         long effectivePrice = proposal.terms().priceCents();
+        String prorationNote = null;
         if (!approvedPrices.isEmpty()) {
             var latest=approvedPrices.get(0);
             var approvedPeriod=proposal.terms().period(latest.index());
@@ -256,7 +258,9 @@ public class ResellerRecurringBillingControllerV2 {
             effectivePrice=latest.cents();
             if (latest.index()==request.periodIndex()) {
                 long previous=approvedPrices.size()==2?approvedPrices.get(1).cents():proposal.terms().priceCents();
-                effectivePrice=za.co.mawa.bes.service.RecurringProrationRules.blend(period,latest.date(),previous,latest.cents());
+                var breakdown=RecurringProrationRules.breakdown(period,latest.date(),previous,latest.cents());
+                effectivePrice=breakdown.netCents();
+                prorationNote=breakdown.invoiceNote();
             }
         }
         LocalDate invoiceDate = actualDate == null ? period.invoiceDate() : actualDate;
@@ -298,6 +302,7 @@ public class ResellerRecurringBillingControllerV2 {
         result.put("illustrativeDueDate", invoiceDate.plusDays(proposal.terms().paymentTermsDays()));
         result.put("currency", "ZAR");
         result.put("netCents", amounts.net().movePointRight(2).longValueExact());
+        if (prorationNote != null) result.put("prorationNote", prorationNote);
         result.put("taxCents", amounts.tax().movePointRight(2).longValueExact());
         result.put("totalCents", amounts.gross().movePointRight(2).longValueExact());
         result.put("vatRatePercent", amounts.ratePercent());
@@ -917,6 +922,8 @@ public class ResellerRecurringBillingControllerV2 {
         invoice.setPartnerId((String) row.get("partner_id"));
         invoice.setInvoiceDate(date); invoice.setDueDate(due); invoice.setStatus("DRAFT");
         invoice.setSubtotalCents(net); invoice.setTaxCents(tax); invoice.setTotalCents(total);
+        // Freeze the explanation with the draft, without altering the single financial line.
+        invoice.setNotes((String) preview.get("prorationNote"));
         String userId = UserContext.getCurrentUserId();
         if (userId == null || userId.isBlank() || userId.length() > 36) throw forbidden();
         invoice.setCreatedBy(userId); invoice.setCurrency("ZAR");
@@ -1026,6 +1033,9 @@ public class ResellerRecurringBillingControllerV2 {
                 || invoice.getInvoiceNo() == null || invoice.getInvoiceNo().isBlank()
                 || !invoice.getPayments().isEmpty() || invoice.getLines().size() != 1)
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Draft or approved calculation changed; reconciliation required");
+        String expectedProrationNote = (String) preview.get("prorationNote");
+        if (!RecurringProrationRules.matchesOrLegacy(invoice.getNotes(), expectedProrationNote))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Draft proration explanation changed; reconciliation required");
         var line = invoice.getLines().get(0);
         if (!java.util.Objects.equals(row.get("product_id"), line.getProductId())
                 || !java.util.Objects.equals(row.get("description"), line.getDescription())
@@ -1045,12 +1055,16 @@ public class ResellerRecurringBillingControllerV2 {
             if (!java.util.Objects.equals(preview.get("vatPolicyId"), current.get("vatPolicyId"))
                     || !java.util.Objects.equals(preview.get("vatRegistered"), current.get("vatRegistered"))
                     || !java.util.Objects.equals(preview.get("vatRatePercent"), current.get("vatRatePercent"))
+                    || !java.util.Objects.equals(preview.get("prorationNote"), current.get("prorationNote"))
                     || !java.util.Objects.equals(preview.get("netCents"), current.get("netCents"))
                     || !java.util.Objects.equals(preview.get("taxCents"), current.get("taxCents"))
                     || !java.util.Objects.equals(preview.get("totalCents"), current.get("totalCents"))
                     || !dates.dueDate().equals(current.get("illustrativeDueDate")))
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Current tax policy or calculation changed; manual reconciliation required");
         }
+        // Legacy unissued drafts can receive the authoritative note at issue time.
+        // Already-issued invoices return earlier and are never changed here.
+        if (expectedProrationNote != null) invoice.setNotes(expectedProrationNote);
         invoice.setInvoiceDate(dates.invoiceDate());
         invoice.setDueDate(dates.dueDate());
         invoice.setStatus("ISSUED");

@@ -21,12 +21,43 @@ public final class RecurringProrationRules {
         return date;
     }
     public static long blend(ResellerRecurringBillingTerms.BillingPeriod period,LocalDate effective,long before,long after) {
-        price(before);price(after);
-        if(effective==null || effective.isBefore(period.start()) || effective.isAfter(period.end())) throw new IllegalArgumentException("Effective date outside service period");
+        return breakdown(period, effective, before, after).netCents();
+    }
+
+    /** Single source for the charged net amount and the explanation snapshotted on the invoice. */
+    public record Breakdown(LocalDate start, LocalDate end, LocalDate effective,
+                            long oldDays, long newDays, long beforeCents, long afterCents, long netCents) {
+        public long totalDays() { return oldDays + newDays; }
+        public String invoiceNote() {
+            if (oldDays == 0) return null; // Boundary change is not prorated.
+            return "Price proration (excl. VAT)\n"
+                + start + " to " + effective.minusDays(1) + ": " + oldDays + "/" + totalDays()
+                + " days x " + money(beforeCents) + "\n"
+                + effective + " to " + end + ": " + newDays + "/" + totalDays()
+                + " days x " + money(afterCents) + "\n"
+                + "Prorated net: " + money(netCents);
+        }
+    }
+
+    private static String money(long cents) {
+        return "R" + BigDecimal.valueOf(cents, 2).toPlainString();
+    }
+
+    public static Breakdown breakdown(ResellerRecurringBillingTerms.BillingPeriod period,
+                                      LocalDate effective, long before, long after) {
+        price(before); price(after);
+        if(effective==null || effective.isBefore(period.start()) || effective.isAfter(period.end()))
+            throw new IllegalArgumentException("Effective date outside service period");
         long days=ChronoUnit.DAYS.between(period.start(),period.end())+1;
         long oldDays=ChronoUnit.DAYS.between(period.start(),effective);
-        return BigDecimal.valueOf(before).multiply(BigDecimal.valueOf(oldDays))
+        long net=BigDecimal.valueOf(before).multiply(BigDecimal.valueOf(oldDays))
             .add(BigDecimal.valueOf(after).multiply(BigDecimal.valueOf(days-oldDays)))
             .divide(BigDecimal.valueOf(days),0,RoundingMode.HALF_UP).longValueExact();
+        return new Breakdown(period.start(), period.end(), effective, oldDays, days-oldDays, before, after, net);
+    }
+
+    /** Old unissued drafts have no note. A non-empty conflicting note requires reconciliation. */
+    public static boolean matchesOrLegacy(String existing, String expected) {
+        return existing == null || existing.isBlank() || java.util.Objects.equals(existing, expected);
     }
 }
