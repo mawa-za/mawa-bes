@@ -841,16 +841,30 @@ public class ResellerRecurringBillingControllerV2 {
     @GetMapping("/agreement/operations")
     public Map<String,Object> operationalMonitor(@PathVariable String clientId,Authentication actor,
                 @RequestHeader(value="X-Role",required=false) String role) {
+        return operationalMonitor(clientId,actor,role,true);
+    }
+
+    /** Lightweight portfolio row; same authorization and pricing rules as the detailed view. */
+    @GetMapping("/agreement/operations/summary")
+    public Map<String,Object> operationalSummary(@PathVariable String clientId,Authentication actor,
+                @RequestHeader(value="X-Role",required=false) String role) {
+        return operationalMonitor(clientId,actor,role,false);
+    }
+
+    private Map<String,Object> operationalMonitor(String clientId,Authentication actor,String role,boolean detail) {
         String assignment=authorize(clientId,actor,role);
         LocalDate today=LocalDate.now(ZoneId.of("Africa/Johannesburg"));
         Map<String,Object> result=new LinkedHashMap<>();
         result.put("businessDate",today);
+        result.put("currency","ZAR");
+        result.put("forecastDays",90);
+        result.put("forecastStatus","NOT_APPROVED");
         var a=operationalAgreement(clientId,assignment);
         if (a==null) { result.put("status","NOT_APPROVED"); return result; }
         result.put("revisionId",a.revision());
         result.put("lifecycleState",a.lifecycle());
         result.put("autoDraftEnabled",a.automatic());
-        result.put("periods",jdbc.queryForList("""
+        if (detail) result.put("periods",jdbc.queryForList("""
             SELECT l.period_index AS periodIndex,l.period_start AS periodStart,l.period_end AS periodEnd,
               l.status,l.net_cents AS netCents,l.tax_cents AS taxCents,l.total_cents AS totalCents,l.invoice_id AS invoiceId,
               i.status AS invoiceStatus,i.balance_cents AS balanceCents,i.due_date AS dueDate
@@ -864,7 +878,7 @@ public class ResellerRecurringBillingControllerV2 {
             WHERE l.revision_id=? AND l.status='LOCAL_ISSUED' AND i.source_type='RESELLER_RECURRING'
               AND i.balance_cents>0
             """,today,a.revision()));
-        result.put("recentRuns",jdbc.queryForList("""
+        if (detail) result.put("recentRuns",jdbc.queryForList("""
             SELECT run_mode AS mode,period_index AS periodIndex,status,actor,evidence_reference AS evidenceReference,
               started_at AS startedAt,finished_at AS finishedAt
             FROM reseller_recurring_billing_run WHERE client_tenant_id=? AND revision_id=?
@@ -874,9 +888,19 @@ public class ResellerRecurringBillingControllerV2 {
             SELECT status FROM reseller_recurring_billing_run WHERE client_tenant_id=? AND revision_id=?
             ORDER BY started_at DESC,id DESC LIMIT 1
             """,String.class,clientId,a.revision());
-        result.put("runRequiresReview",!recent.isEmpty() && java.util.Set.of("STARTED","FAILED_REVIEW").contains(recent.get(0)));
+        Long unresolved=jdbc.queryForObject("""
+            SELECT COUNT(*) FROM reseller_recurring_billing_run WHERE client_tenant_id=? AND revision_id=? AND status='STARTED'
+            """,Long.class,clientId,a.revision());
+        result.put("unresolvedStartedCount",unresolved);
+        if (detail) result.put("unresolvedStartedRuns",jdbc.queryForList("""
+            SELECT run_mode AS mode,period_index AS periodIndex,actor,evidence_reference AS evidenceReference,started_at AS startedAt
+            FROM reseller_recurring_billing_run WHERE client_tenant_id=? AND revision_id=? AND status='STARTED'
+            ORDER BY started_at,id LIMIT 100
+            """,clientId,a.revision()));
+        result.put("runRequiresReview",(unresolved!=null && unresolved>0)
+            || (!recent.isEmpty() && java.util.Set.of("STARTED","FAILED_REVIEW").contains(recent.get(0))));
         result.put("retryAllowed",false);
-        if (!"ACTIVE".equals(a.lifecycle())) { result.put("status","INACTIVE"); return result; }
+        if (!"ACTIVE".equals(a.lifecycle())) { result.put("status","INACTIVE"); result.put("forecastStatus","INACTIVE"); return result; }
         try {
             var decision=operationalDecision(a,today);
             result.put("status",decision.status());
@@ -885,20 +909,44 @@ public class ResellerRecurringBillingControllerV2 {
             result.put("retryAllowed","DUE".equals(decision.status()) && draftEnabled
                 && access.hasPermission("reseller-recurring-billing-approve",role)
                 && access.hasPermission("reseller-recurring-billing-create-draft",role));
-            if (!"AWAITING_ISSUE".equals(decision.status())) {
+            var selection=za.co.mawa.bes.service.RecurringRetailForecastRules.select(a.terms(),decision.index(),decision.status(),today);
+            result.put("forecastStatus",selection.status());
+            result.put("forecastScheduledCount",selection.indices().size());
+            var quotes=new java.util.ArrayList<Map<String,Object>>();
+            int unavailableCount=0;
+            // Each future period is independently authorized, including both service boundaries.
+            // This is a scenario only: no invoice, entitlement, cursor, journal or provider mutation.
+            for (int index:selection.indices()) {
                 try {
-                    // Same authoritative quote as draft generation. Future VAT policy may not yet exist.
-                    String current=authorize(clientId,actor,role,a.terms().period(decision.index()).start());
-                    if (assignment.equals(current))
-                        result.put("indicativeNext",calculateAuthorizedPreview(clientId,assignment,a.revision(),
-                            new VatPreviewRequest(decision.index(),a.treatment()),null));
+                    var quote=forecastQuote(clientId,assignment,a,index,actor,role);
+                    quotes.add(quote);
+                    if (index==decision.index()) result.put("indicativeNext",quote);
+                } catch (RuntimeException unavailable) { unavailableCount++; }
+            }
+            result.put("forecastKnownCount",quotes.size());
+            result.put("forecastUnavailableCount",unavailableCount);
+            result.put("forecastPeriods",quotes);
+            result.put("forecastUnavailable",unavailableCount>0);
+            if (unavailableCount>0 && "SCHEDULED".equals(selection.status())) result.put("forecastStatus","PARTIAL");
+            if (detail && selection.indices().isEmpty() && !"AWAITING_ISSUE".equals(decision.status())) {
+                try {
+                    result.put("indicativeNext",forecastQuote(clientId,assignment,a,decision.index(),actor,role));
                 } catch (RuntimeException unavailable) { result.put("forecastUnavailable",true); }
             }
         } catch (RuntimeException invalid) {
             result.put("status","LEDGER_REVIEW");
+            result.put("forecastStatus","LEDGER_REVIEW");
             result.put("retryAllowed",false);
         }
         return result;
+    }
+
+    private Map<String,Object> forecastQuote(String clientId,String assignment,OperationalAgreement a,int index,
+            Authentication actor,String role) {
+        var period=a.terms().period(index);
+        if (!assignment.equals(authorize(clientId,actor,role,period.start()))
+                || !assignment.equals(authorize(clientId,actor,role,period.end()))) throw forbidden();
+        return calculateAuthorizedPreview(clientId,assignment,a.revision(),new VatPreviewRequest(index,a.treatment()),null);
     }
 
     public record ReviewedDraftRun(long revisionId,int periodIndex,String evidenceReference) {}
