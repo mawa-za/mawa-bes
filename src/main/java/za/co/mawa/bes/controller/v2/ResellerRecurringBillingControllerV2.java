@@ -33,6 +33,10 @@ public class ResellerRecurringBillingControllerV2 {
     private final ObjectMapper json;
     private final JdbcTemplate jdbc;
     @org.springframework.beans.factory.annotation.Autowired
+    private za.co.mawa.bes.service.v2.RecurringRetailRunJournal runJournal;
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.transaction.PlatformTransactionManager billingTransactionManager;
+    @org.springframework.beans.factory.annotation.Autowired
     private za.co.mawa.bes.service.InvoiceService invoices;
     @org.springframework.beans.factory.annotation.Autowired
     private RecurringXeroPostingService recurringXero;
@@ -808,6 +812,130 @@ public class ResellerRecurringBillingControllerV2 {
             if (matches!=1) throw forbidden();
         } catch (ResponseStatusException ex) { throw ex; }
         catch (Exception ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Unable to verify automatic billing eligibility"); }
+    }
+
+    private record OperationalAgreement(long revision, String lifecycle, boolean automatic,
+            String treatment, ResellerRecurringBillingTerms terms) {}
+    private OperationalAgreement operationalAgreement(String client,String assignment) {
+        var rows=jdbc.query("""
+            SELECT a.revision_id,a.lifecycle_state,a.auto_draft_enabled,a.tax_treatment,
+              p.description,p.cycle,p.price_cents,p.first_period_start,p.payment_terms_days
+            FROM reseller_recurring_billing_agreement a JOIN reseller_recurring_billing_proposal p
+              ON p.revision_id=a.revision_id
+            WHERE a.client_tenant_id=? AND a.assignment_id=? AND a.status='APPROVED_POSTING_DISABLED'
+            """,(rs,i)->new OperationalAgreement(rs.getLong(1),rs.getString(2),rs.getBoolean(3),rs.getString(4),
+                new ResellerRecurringBillingTerms(rs.getString(5),rs.getString(6),rs.getLong(7),
+                    rs.getObject(8,LocalDate.class),rs.getInt(9))),client,assignment);
+        if (rows.size()>1) throw new IllegalStateException("Ambiguous agreement");
+        return rows.isEmpty()?null:rows.get(0);
+    }
+    private za.co.mawa.bes.service.RecurringAutoDraftRules.Decision operationalDecision(OperationalAgreement a,LocalDate today) {
+        var ledger=jdbc.query("""
+            SELECT period_index,status,period_start,period_end,invoice_date,due_date
+            FROM reseller_recurring_billing_period WHERE revision_id=? ORDER BY period_index
+            """,(rs,i)->new za.co.mawa.bes.service.RecurringAutoDraftRules.LedgerPeriod(rs.getInt(1),rs.getString(2),
+                rs.getObject(3,LocalDate.class),rs.getObject(4,LocalDate.class),
+                rs.getObject(5,LocalDate.class),rs.getObject(6,LocalDate.class)),a.revision());
+        return za.co.mawa.bes.service.RecurringAutoDraftRules.next(a.terms(),ledger,today);
+    }
+    @GetMapping("/agreement/operations")
+    public Map<String,Object> operationalMonitor(@PathVariable String clientId,Authentication actor,
+                @RequestHeader(value="X-Role",required=false) String role) {
+        String assignment=authorize(clientId,actor,role);
+        LocalDate today=LocalDate.now(ZoneId.of("Africa/Johannesburg"));
+        Map<String,Object> result=new LinkedHashMap<>();
+        result.put("businessDate",today);
+        var a=operationalAgreement(clientId,assignment);
+        if (a==null) { result.put("status","NOT_APPROVED"); return result; }
+        result.put("revisionId",a.revision());
+        result.put("lifecycleState",a.lifecycle());
+        result.put("autoDraftEnabled",a.automatic());
+        result.put("periods",jdbc.queryForList("""
+            SELECT l.period_index AS periodIndex,l.period_start AS periodStart,l.period_end AS periodEnd,
+              l.status,l.net_cents AS netCents,l.tax_cents AS taxCents,l.total_cents AS totalCents,l.invoice_id AS invoiceId,
+              i.status AS invoiceStatus,i.balance_cents AS balanceCents,i.due_date AS dueDate
+            FROM reseller_recurring_billing_period l LEFT JOIN invoice i ON i.id=l.invoice_id
+            WHERE l.revision_id=? ORDER BY l.period_index DESC LIMIT 100
+            """,a.revision()));
+        result.put("outstanding",jdbc.queryForMap("""
+            SELECT COUNT(*) AS invoiceCount,COALESCE(SUM(i.balance_cents),0) AS balanceCents,
+              COALESCE(SUM(CASE WHEN i.due_date<? THEN i.balance_cents ELSE 0 END),0) AS overdueCents
+            FROM reseller_recurring_billing_period l JOIN invoice i ON i.id=l.invoice_id
+            WHERE l.revision_id=? AND l.status='LOCAL_ISSUED' AND i.source_type='RESELLER_RECURRING'
+              AND i.balance_cents>0
+            """,today,a.revision()));
+        result.put("recentRuns",jdbc.queryForList("""
+            SELECT run_mode AS mode,period_index AS periodIndex,status,actor,evidence_reference AS evidenceReference,
+              started_at AS startedAt,finished_at AS finishedAt
+            FROM reseller_recurring_billing_run WHERE client_tenant_id=? AND revision_id=?
+            ORDER BY started_at DESC,id DESC LIMIT 100
+            """,clientId,a.revision()));
+        var recent=jdbc.queryForList("""
+            SELECT status FROM reseller_recurring_billing_run WHERE client_tenant_id=? AND revision_id=?
+            ORDER BY started_at DESC,id DESC LIMIT 1
+            """,String.class,clientId,a.revision());
+        result.put("runRequiresReview",!recent.isEmpty() && java.util.Set.of("STARTED","FAILED_REVIEW").contains(recent.get(0)));
+        result.put("retryAllowed",false);
+        if (!"ACTIVE".equals(a.lifecycle())) { result.put("status","INACTIVE"); return result; }
+        try {
+            var decision=operationalDecision(a,today);
+            result.put("status",decision.status());
+            result.put("periodIndex",decision.index());
+            result.put("nextBillingDate",a.terms().period(decision.index()).invoiceDate());
+            result.put("retryAllowed","DUE".equals(decision.status()) && draftEnabled
+                && access.hasPermission("reseller-recurring-billing-approve",role)
+                && access.hasPermission("reseller-recurring-billing-create-draft",role));
+            if (!"AWAITING_ISSUE".equals(decision.status())) {
+                try {
+                    // Same authoritative quote as draft generation. Future VAT policy may not yet exist.
+                    String current=authorize(clientId,actor,role,a.terms().period(decision.index()).start());
+                    if (assignment.equals(current))
+                        result.put("indicativeNext",calculateAuthorizedPreview(clientId,assignment,a.revision(),
+                            new VatPreviewRequest(decision.index(),a.treatment()),null));
+                } catch (RuntimeException unavailable) { result.put("forecastUnavailable",true); }
+            }
+        } catch (RuntimeException invalid) {
+            result.put("status","LEDGER_REVIEW");
+            result.put("retryAllowed",false);
+        }
+        return result;
+    }
+
+    public record ReviewedDraftRun(long revisionId,int periodIndex,String evidenceReference) {}
+    @PostMapping("/agreement/operations/recover-draft")
+    public Map<String,Object> recoverDraft(@PathVariable String clientId,Authentication actor,
+                @RequestHeader(value="X-Role",required=false) String role,@RequestBody ReviewedDraftRun request) {
+        String assignment=authorize(clientId,actor,role);
+        if (!draftEnabled || !access.hasPermission("reseller-recurring-billing-approve",role)
+                || !access.hasPermission("reseller-recurring-billing-create-draft",role)) throw forbidden();
+        if (request==null || request.revisionId()<=0 || request.periodIndex()<0 || request.periodIndex()>1200
+                || request.evidenceReference()==null || request.evidenceReference().isBlank()
+                || request.evidenceReference().length()>255)
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Expected period and recovery evidence required");
+        var selected=operationalAgreement(clientId,assignment);
+        if (selected==null || selected.revision()!=request.revisionId())
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"Agreement changed; refresh");
+        String status=runJournal.run(clientId,request.revisionId(),request.periodIndex(),"REVIEWED",actor.getName(),
+                request.evidenceReference().trim(),()->new org.springframework.transaction.support.TransactionTemplate(billingTransactionManager)
+                .execute(tx->{
+                    assertSharedTenantTransaction();
+                    lockClient(clientId);
+                    var a=operationalAgreement(clientId,assignment);
+                    if (a==null || a.revision()!=request.revisionId() || !"ACTIVE".equals(a.lifecycle()))
+                        throw new ResponseStatusException(HttpStatus.CONFLICT,"Agreement changed; refresh");
+                    var decision=operationalDecision(a,LocalDate.now(ZoneId.of("Africa/Johannesburg")));
+                    if (!za.co.mawa.bes.service.ReviewedRetailRecoveryRules.matches(a.revision(),a.lifecycle(),
+                            decision.index(),decision.status(),request.revisionId(),request.periodIndex()))
+                        throw new ResponseStatusException(HttpStatus.CONFLICT,"Selected period no longer due; refresh history");
+                    if (!assignment.equals(authorize(clientId,actor,role,a.terms().period(decision.index()).start()))) throw forbidden();
+                    var prepared=prepareAuthorizedPeriod(clientId,assignment,actor.getName(),false,actor,role);
+                    if (!"PREPARED_NOT_POSTED".equals(prepared.get("status"))
+                            || ((Number)prepared.get("periodIndex")).intValue()!=decision.index())
+                        throw new ResponseStatusException(HttpStatus.CONFLICT,"Prepared period changed");
+                    var created=createAuthorizedDraft(clientId,assignment,decision.index(),false,actor,role);
+                    return (String)created.get("status");
+                }));
+        return Map.of("status",status,"revisionId",request.revisionId(),"periodIndex",request.periodIndex());
     }
 
     /** Persist a due-period calculation snapshot, without allocating an invoice number or posting. */
