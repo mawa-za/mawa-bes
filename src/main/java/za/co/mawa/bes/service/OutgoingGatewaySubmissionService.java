@@ -77,6 +77,11 @@ public class OutgoingGatewaySubmissionService {
             case "reporting" -> "A report";
             default -> throw new SecurityException("Unknown mail client");
         };
+        // A signed billing-only daily alert uses a fixed template; never accept arbitrary content.
+        boolean recurringAlert="billing".equals(client)
+                && request.reference().matches("RECURRING-REVIEW-[0-9]{4}-[0-9]{2}-[0-9]{2}")
+                && request.eventId().equals("billing-recurring-review-"+request.reference().substring("RECURRING-REVIEW-".length()));
+        if(recurringAlert){ subject="MAWA recurring billing requires review";description="A recurring billing operations review reminder"; }
         String html = "<html><body><p>" + description
                 + " is available in MAWA.</p><p>Reference: "
                 + HtmlUtils.htmlEscape(request.reference()) + "</p></body></html>";

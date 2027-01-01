@@ -88,6 +88,12 @@ public class InvoicePDFService {
             addFuneralIdentitySection(document, invoice, bold, regular);
             addLineItems(document, invoice, bold, regular);
             addTotals(document, invoice, bold, regular);
+            // Recurring invoice notes are the immutable actual-day calculation explanation.
+            // Render even on the watermarked test PDF; never regenerate from current terms.
+            if (InvoiceService.RECURRING_SOURCE.equals(invoice.getSourceType()) && !safe(invoice.getNotes()).isBlank()) {
+                document.add(new Paragraph(invoice.getNotes()).setFont(regular).setFontSize(9)
+                        .setFontColor(TEXT_GREY).setMarginTop(8));
+            }
             if (testOnly) document.add(new Paragraph("Payment instructions intentionally omitted from this test copy.")
                     .setFont(bold).setFontColor(ColorConstants.RED).setFontSize(9).setMarginTop(10));
             else addPaymentInformation(document, invoice, bold, regular);
@@ -222,7 +228,9 @@ public class InvoicePDFService {
             addBankRow(banking, "Branch code", branch, bold, regular);
             document.add(banking);
         }
-        if (!safe(invoice.getNotes()).isBlank() && !"FUNERAL_SERVICE".equalsIgnoreCase(safe(invoice.getSourceType()))) {
+        if (!safe(invoice.getNotes()).isBlank()
+                && !InvoiceService.RECURRING_SOURCE.equals(invoice.getSourceType())
+                && !"FUNERAL_SERVICE".equalsIgnoreCase(safe(invoice.getSourceType()))) {
             document.add(new Paragraph(invoice.getNotes()).setFont(regular).setFontSize(8).setFontColor(TEXT_GREY).setMarginTop(8));
         }
     }

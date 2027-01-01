@@ -20,6 +20,8 @@ public class RecurringAutoDraftJob {
     private final JdbcTemplate jdbc;
     private final BackgroundExecutionContextService background;
     private final ResellerRecurringBillingControllerV2 billing;
+    @org.springframework.beans.factory.annotation.Autowired
+    private RecurringRetailRunJournal runJournal;
     @Value("${mawa.recurring-billing.retail-auto-draft-test-enabled:false}") private boolean enabled;
     @Value("${mawa.recurring-billing.retail-draft-enabled:false}") private boolean draftEnabled;
     @Value("${mawa.recurring-billing.retail-auto-draft-test-tenant:}") private String tenant;
@@ -42,7 +44,9 @@ public class RecurringAutoDraftJob {
             for (var agreement:agreements) {
                 long revision=((Number)agreement.get("revision_id")).longValue();
                 try {
-                    String result=billing.processAutomaticDraft((String)agreement.get("client_tenant_id"),revision);
+                    String client=(String)agreement.get("client_tenant_id");
+                    String result=runJournal.run(client,revision,null,"AUTO_DRAFT","BGUSER",null,
+                            ()->billing.processAutomaticDraft(client,revision));
                     if ("DRAFT_CREATED".equals(result)) log.info("Recurring test draft generated: tenant={}, revision={}",tenant,revision);
                 } catch (Exception ex) {
                     log.warn("Recurring test draft failed: tenant={}, revision={}, type={}",tenant,revision,ex.getClass().getSimpleName());
