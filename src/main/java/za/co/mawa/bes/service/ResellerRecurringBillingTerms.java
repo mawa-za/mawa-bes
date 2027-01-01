@@ -4,7 +4,12 @@ import java.time.LocalDate;
 
 /** Fixed retail price preview only; no tax calculation, posting or activation. */
 public record ResellerRecurringBillingTerms(String description, String cycle, Long priceCents,
-                                           LocalDate firstPeriodStart, Integer paymentTermsDays) {
+                                           LocalDate firstPeriodStart, Integer paymentTermsDays, String billingTiming) {
+    public ResellerRecurringBillingTerms(String description,String cycle,Long priceCents,
+            LocalDate firstPeriodStart,Integer paymentTermsDays) {
+        this(description,cycle,priceCents,firstPeriodStart,paymentTermsDays,"ARREARS");
+    }
+    public boolean advance() { return "ADVANCE_FIXED".equals(billingTiming); }
     public ResellerRecurringBillingTerms {
         if (description == null || description.isBlank() || description.length() > 200)
             throw new IllegalArgumentException("Description must contain 1 to 200 characters");
@@ -16,6 +21,9 @@ public record ResellerRecurringBillingTerms(String description, String cycle, Lo
             throw new IllegalArgumentException("First period start is required and must be between 2000 and 2098");
         if (paymentTermsDays == null || paymentTermsDays < 0 || paymentTermsDays > 365)
             throw new IllegalArgumentException("Payment terms must be between 0 and 365 days");
+        if (billingTiming == null) billingTiming = "ARREARS"; // compatibility with old clients
+        if (!java.util.Set.of("ARREARS","ADVANCE_FIXED").contains(billingTiming))
+            throw new IllegalArgumentException("Unsupported retail billing timing");
         description = description.trim();
     }
     private int monthsPerPeriod() {
@@ -33,10 +41,11 @@ public record ResellerRecurringBillingTerms(String description, String cycle, Lo
         long months = monthsPerPeriod();
         LocalDate start = firstPeriodStart.plusMonths(months * index);
         LocalDate next = firstPeriodStart.plusMonths(months * (index + 1L));
-        return new BillingPeriod(start, next.minusDays(1), next, next.plusDays(paymentTermsDays));
+        LocalDate invoiceDate = advance() ? start : next;
+        return new BillingPeriod(start, next.minusDays(1), invoiceDate, invoiceDate.plusDays(paymentTermsDays));
     }
 
-    public LocalDate nextBoundary() { return period(0).invoiceDate(); }
+    public LocalDate nextBoundary() { return period(0).end().plusDays(1); }
     public LocalDate periodEnd() { return period(0).end(); }
     public LocalDate previewDueDate() { return period(0).dueDate(); }
 }

@@ -15,7 +15,7 @@ public final class RecurringProrationRules {
         var period=terms.period(index);
         LocalDate date=effective==null?period.start():effective;
         if(date.isBefore(period.start()) || date.isAfter(period.end()) || !date.isAfter(today)) throw new IllegalArgumentException("Effective date must be future and inside selected period");
-        if(!date.equals(period.start()) && !enabled) throw new IllegalArgumentException("Mid-period price changes disabled");
+        if(!date.equals(period.start()) && (!enabled || terms.advance())) throw new IllegalArgumentException("Mid-period price changes disabled");
         if(existing.stream().anyMatch(i->i>=index)) throw new IllegalArgumentException("A prepared or issued period would be affected");
         if(approved.stream().anyMatch(i->i>=index)) throw new IllegalArgumentException("Price changes must follow existing approved changes");
         return date;
